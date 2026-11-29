@@ -80,6 +80,8 @@ These can be set per-stream when calling `.stream(name, options)`:
 | `readBlockTime` | `number` (ms) | `5000` | How long to block waiting for new messages |
 | `claimIdleTime` | `number` (ms) | `15000` | How long a message must be idle before another consumer can claim it |
 | `maxLen` | `number` | `100000` | Maximum number of entries the stream will hold (trimmed with `MAXLEN ~`) |
+| `deadConsumerIdleTime` | `number` (ms) | `86400000` (24h) | Consumers in the group idle longer than this **and** with no pending messages are removed (e.g. names left by stopped or killed pods). `0` disables the cleanup. Values below `2 × (readBlockTime + claimIdleTime)` are raised to that floor |
+| `deadConsumerCheckInterval` | `number` (ms) | `21600000` (6h) | How often each consumer runs that cleanup. It also runs on startup and when the consumer is stopped. `0` disables the periodic run (it still runs on stop) |
 
 ```ts
 const stream = streams

@@ -9,6 +9,20 @@ export type EventProcessor = <T>(
   eventObj: IEvent<T> | IWaitEvent<T>
 ) => Promise<any>;
 
+export const DEFAULT_DEAD_CONSUMER_IDLE_TIME = 24 * 60 * 60 * 1000;
+export const DEFAULT_DEAD_CONSUMER_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+
+// XINFO CONSUMERS returns each consumer as a flat [key, value, key, value, ...] array (RESP2)
+// or as an object (RESP3 / some clients).
+function parseInfoEntry(raw: unknown): Record<string, unknown> {
+  if (Array.isArray(raw)) {
+    const out: Record<string, unknown> = {};
+    for (let i = 0; i + 1 < raw.length; i += 2) out[String(raw[i])] = raw[i + 1];
+    return out;
+  }
+  return (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+}
+
 export class StreamConsumer {
 
   protected logger: loggerFactory.Logger;
@@ -74,6 +88,7 @@ export class StreamConsumer {
 
   protected async tryReading(): Promise<void> {
     while (!this.disposing) {
+      await this.cleanupDeadConsumers();
       try {
         const claimedAnything = await this.doClaim();
         if (claimedAnything && !this.disposing) continue;
@@ -195,29 +210,75 @@ export class StreamConsumer {
     return result;
   }
 
+  /**
+   * Stops reading and waits for the in-flight read/claim iteration (and everything it buffered) to finish.
+   *
+   * This consumer is deliberately NOT removed from the group: XGROUP DELCONSUMER would discard its pending
+   * entries (messages whose handler failed and that are waiting for a retry). They stay pending, so the
+   * live consumers' `doClaim()` retries them, exactly as for a crashed consumer. Instead, the dead-consumer
+   * cleanup runs once here, and its name is removed by a later cleanup once it is idle and owns nothing.
+   */
   async dispose(): Promise<void> {
     this.disposing = true;
-    // Wait for the in-flight read/claim iteration (and everything it buffered) to finish
-    // before deregistering, so we don't delete the consumer out from under active work.
     await this.readingLoop;
-    await this.removeConsumer();
+    await this.cleanupDeadConsumers(true);
   }
 
-  protected async removeConsumer(): Promise<void> {
+  protected lastTimeConsumersCleanup = 0;
+
+  /**
+   * Removes consumers that have been idle (XINFO CONSUMERS `idle`) longer than `deadConsumerIdleTime` and
+   * own no pending messages, e.g. names left behind by stopped or killed pods.
+   *
+   * Runs from the reading loop every `deadConsumerCheckInterval`, and on `dispose()` (`force`).
+   * Live consumers poll (XREADGROUP BLOCK) every `readBlockTime`, so their idle time stays far below the
+   * threshold. Uses plain sequential Redis 5.0 commands; never throws.
+   */
+  protected async cleanupDeadConsumers(force = false): Promise<void> {
+    const { streamName, groupName, peerName, readBlockTime, claimIdleTime } = this.config;
+    const idleTime = this.config.deadConsumerIdleTime ?? DEFAULT_DEAD_CONSUMER_IDLE_TIME;
+    if (!(idleTime > 0) || !this.redis.xinfo) return;
+
+    if (!force) {
+      const interval = this.config.deadConsumerCheckInterval ?? DEFAULT_DEAD_CONSUMER_CHECK_INTERVAL;
+      if (!(interval > 0)) return;
+      if (this.lastTimeConsumersCleanup + interval > Date.now()) return;
+    }
+    this.lastTimeConsumersCleanup = Date.now();
+
+    const threshold = Math.max(idleTime, 2 * (readBlockTime + claimIdleTime));
     try {
-      await this.redis.xgroup(
-        'DELCONSUMER',
-        this.config.streamName,
-        this.config.groupName,
-        this.config.peerName,
-      );
-      this.logger.trace('Consumer removed from group', this.config.peerName);
+      const consumers: unknown[] = await this.redis.xinfo('CONSUMERS', streamName, groupName);
+      for (const raw of consumers ?? []) {
+        const info = parseInfoEntry(raw);
+        const name = info.name !== undefined ? String(info.name) : undefined;
+        if (!name || name === peerName) continue;
+        if (Number(info.pending) !== 0 || !(Number(info.idle) > threshold)) continue;
+        if (await this.removeConsumerIfNoPending(name)) {
+          this.logger.info(`Removed dead consumer '${name}' (idle ${info.idle}ms) from group '${groupName}'`);
+        }
+      }
     } catch (err) {
-      this.logger.error(
-        `Error removing consumer '${this.config.peerName}' from group '${this.config.groupName}'`,
-        err,
+      this.logger.warn(`Error while cleaning up dead consumers of group '${groupName}'`, err);
+    }
+  }
+
+  /**
+   * Re-checks that `consumer` owns no pending messages, then runs XGROUP DELCONSUMER
+   * (which would otherwise discard them). Returns false when the consumer was kept.
+   */
+  protected async removeConsumerIfNoPending(consumer: string): Promise<boolean> {
+    const { streamName, groupName } = this.config;
+    const pending: unknown[] = await this.redis.xpending(streamName, groupName, '-', '+', 1, consumer);
+    if (pending && pending.length) return false;
+    const discarded = Number(await this.redis.xgroup('DELCONSUMER', streamName, groupName, consumer));
+    if (discarded > 0) {
+      this.logger.warn(
+        `Removing consumer '${consumer}' from group '${groupName}' discarded ${discarded} pending message(s) ` +
+        `on stream '${streamName}'. Is the consumer name (peerName) used by more than one process?`,
       );
     }
+    return true;
   }
 
   async publishDeadLetters(...messages: [string, string[]][]): Promise<void> {

@@ -303,12 +303,17 @@ await stream['job.queued']({ jobId: 'job-123' });
 
 Stop the consumer cleanly on process exit to avoid mid-flight message loss.
 
-`stop()` stops reading, waits for in-flight/buffered messages to finish processing
-and be acked, and then removes the consumer from the Redis consumer group (via
-`XGROUP DELCONSUMER`) so it stops showing up in `XINFO CONSUMERS` and no longer
-holds a name that a replacement pod would need. **Always `await` it** before the
-process exits (e.g. on pod termination) — otherwise the process may exit before
-the consumer is removed.
+`stop()` stops reading and waits for in-flight/buffered messages to finish processing
+and be acked. It does **not** delete the consumer from the group: `XGROUP DELCONSUMER`
+would discard messages whose handler failed and that are waiting to be retried. Those
+stay pending and the other consumers retry them, exactly as when a pod crashes.
+
+Names of stopped or killed consumers are cleaned up by the live consumers: every
+`deadConsumerCheckInterval` (default 6 hours), on startup and on `stop()`, consumers
+idle for more than `deadConsumerIdleTime` (default 24 hours) that own no pending
+messages are removed. The consumer name (`peerName`) must be unique per running
+process (stable StatefulSet pod names are fine). **Always `await` `stop()`** before
+the process exits (e.g. on pod termination).
 
 ```ts
 import { RedisStreams, event } from 'ioredis-streams';
@@ -325,7 +330,7 @@ const { stop } = await stream.consume();
 // Graceful shutdown on SIGTERM / SIGINT (e.g. Kubernetes pod termination)
 const shutdown = async () => {
   console.log('Shutting down...');
-  await stop(); // finishes in-flight work, then deregisters the consumer
+  await stop(); // finishes in-flight work; pending (failed) messages stay retryable
   process.exit(0);
 };
 
