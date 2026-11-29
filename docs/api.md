@@ -172,7 +172,7 @@ Starts the consumer loop. Must be called after all `.handle()` registrations.
 
 | Method | Description |
 |---|---|
-| `stop()` | Gracefully stops reading new messages, waits for in-flight/buffered messages to finish processing, then removes the consumer from the Redis consumer group (`XGROUP DELCONSUMER`). Always `await` it — e.g. before your process exits on `SIGTERM` — so the consumer is actually deregistered instead of being left behind (which would otherwise happen every time a pod restarts or is deleted). |
+| `stop()` | Gracefully stops reading new messages and waits for in-flight/buffered messages to finish processing. The consumer is **not** deleted from the group: messages whose handler failed stay pending and are retried by the other consumers, exactly as for a crashed consumer. `stop()` then runs the dead-consumer cleanup once (see `deadConsumerIdleTime`), and this consumer's own name is removed by a later cleanup once it is idle and owns no pending messages. Always `await` it before your process exits (e.g. on `SIGTERM`). |
 | `continue()` | Resumes a stopped consumer without re-initializing. |
 
 ```ts
@@ -370,6 +370,8 @@ type StreamConfigs = {
   readBlockTime: number;
   claimIdleTime: number;
   maxLen: number;
+  deadConsumerIdleTime?: number;      // default 86400000 (24h), 0 disables dead-consumer cleanup
+  deadConsumerCheckInterval?: number; // default 21600000 (6h), 0 = only on startup/stop
 }
 ```
 

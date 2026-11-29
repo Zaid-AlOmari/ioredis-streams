@@ -1,6 +1,9 @@
 import 'mocha';
 import { expect } from 'chai';
-import { StreamConsumer, EventProcessor } from '../src/stream-consumer';
+import sinon from 'sinon';
+import {
+  StreamConsumer, EventProcessor, DEFAULT_DEAD_CONSUMER_IDLE_TIME, DEFAULT_DEAD_CONSUMER_CHECK_INTERVAL,
+} from '../src/stream-consumer';
 import { ConsumerConfigs, IEvent, IWaitEvent } from '../src/types';
 import { createFakeRedis, FakeRedis } from './helpers/fake-redis';
 
@@ -17,6 +20,16 @@ class T extends StreamConsumer {
   async testDoRead() { return this.doRead(); }
   async testProcessMessage(id: string, message: string[]) { return this.processMessage(id, message); }
   async testTryReading() { return this.tryReading(); }
+  async testCleanupDeadConsumers() { return this.cleanupDeadConsumers(); }
+  get testLastTimeConsumersCleanup() { return this.lastTimeConsumersCleanup; }
+  set testLastTimeConsumersCleanup(v: number) { this.lastTimeConsumersCleanup = v; }
+}
+
+function makeLogger() {
+  const calls: Record<string, any[][]> = { trace: [], info: [], warn: [], error: [] };
+  const logger: any = {};
+  for (const level of Object.keys(calls)) logger[level] = (...args: any[]) => { calls[level].push(args); };
+  return { logger, calls };
 }
 
 function makeConfig(overrides: Partial<ConsumerConfigs> = {}): ConsumerConfigs {
@@ -416,6 +429,9 @@ describe('StreamConsumer', () => {
   });
 
   describe('dispose()', () => {
+    const HOUR = 60 * 60 * 1000;
+    const flat = (name: string, pending: number, idle: number) => ['name', name, 'pending', pending, 'idle', idle];
+
     it('sets the disposing flag to stop the reading loop', async () => {
       const fake = createFakeRedis();
       const consumer = new T(fake, async () => undefined, makeConfig());
@@ -424,16 +440,35 @@ describe('StreamConsumer', () => {
       expect(consumer.testDisposing).to.be.true;
     });
 
-    it('removes the consumer from the group via XGROUP DELCONSUMER', async () => {
-      const fake = createFakeRedis();
+    it('does not remove itself from the group, so its pending messages stay retryable', async () => {
+      const fake: any = createFakeRedis();
+      fake.xinfo = sinon.stub().resolves([flat('peer-1', 2, 25 * HOUR)]);
       const consumer = new T(fake, async () => undefined, makeConfig());
       await consumer.dispose();
-      expect(fake.xgroup.calledWith('DELCONSUMER', 'my-stream', 'my-group', 'peer-1')).to.be.true;
+      expect(fake.xgroup.calledWith('DELCONSUMER', 'my-stream', 'my-group', 'peer-1')).to.be.false;
     });
 
-    it('waits for the in-flight reading loop to finish before removing the consumer', async () => {
-      const fake = createFakeRedis();
-      fake.xpending.resolves([]);
+    it('runs the dead-consumer cleanup on stop, even right after a periodic run', async () => {
+      const fake: any = createFakeRedis();
+      fake.xinfo = sinon.stub().resolves([flat('dead', 0, 25 * HOUR)]);
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      consumer.testLastTimeConsumersCleanup = Date.now();
+      await consumer.dispose();
+      expect(fake.xinfo.calledOnce).to.be.true;
+      expect(fake.xgroup.calledWith('DELCONSUMER', 'my-stream', 'my-group', 'dead')).to.be.true;
+    });
+
+    it('runs the cleanup on stop even when the periodic run is disabled', async () => {
+      const fake: any = createFakeRedis();
+      fake.xinfo = sinon.stub().resolves([]);
+      const consumer = new T(fake, async () => undefined, makeConfig({ deadConsumerCheckInterval: 0 }));
+      await consumer.dispose();
+      expect(fake.xinfo.calledOnce).to.be.true;
+    });
+
+    it('waits for the in-flight reading loop to finish before running the cleanup', async () => {
+      const fake: any = createFakeRedis();
+      fake.xinfo = sinon.stub().resolves([]);
       let unblock!: () => void;
       fake.xreadgroup.callsFake(async () => {
         await new Promise<void>(r => { unblock = r; });
@@ -442,27 +477,156 @@ describe('StreamConsumer', () => {
 
       const consumer = new T(fake, async () => undefined, makeConfig());
       consumer.lastTimePendingCheck = Date.now(); // skip claim
+      consumer.testLastTimeConsumersCleanup = Date.now(); // skip periodic cleanup
 
       const started = consumer.start();
-      // give start() a tick to enter tryReading() and register the in-flight xreadgroup call
       await new Promise(r => setTimeout(r, 0));
 
       const disposing = consumer.dispose();
-      // DELCONSUMER must not fire while the read is still blocked
-      expect(fake.xgroup.calledWith('DELCONSUMER')).to.be.false;
+      await new Promise(r => setTimeout(r, 0));
+      expect(fake.xinfo.called).to.be.false;
 
       unblock();
       await started;
       await disposing;
-
-      expect(fake.xgroup.calledWith('DELCONSUMER', 'my-stream', 'my-group', 'peer-1')).to.be.true;
+      expect(fake.xinfo.calledOnce).to.be.true;
     });
 
-    it('logs and swallows errors from XGROUP DELCONSUMER instead of throwing', async () => {
-      const fake = createFakeRedis();
-      fake.xgroup.rejects(new Error('connection closed'));
+    it('never throws when the cleanup fails', async () => {
+      const fake: any = createFakeRedis();
+      fake.xinfo = sinon.stub().rejects(new Error('connection closed'));
       const consumer = new T(fake, async () => undefined, makeConfig());
       await expect(consumer.dispose()).to.eventually.not.be.rejected;
+    });
+  });
+
+  describe('cleanupDeadConsumers()', () => {
+    const HOUR = 60 * 60 * 1000;
+    const flat = (name: string, pending: number, idle: number) => ['name', name, 'pending', pending, 'idle', idle];
+
+    function setup(consumers: any[], overrides: Partial<ConsumerConfigs> = {}) {
+      const fake: any = createFakeRedis();
+      fake.xinfo = sinon.stub().resolves(consumers);
+      const { logger, calls } = makeLogger();
+      const consumer = new T(fake, async () => undefined, makeConfig({ logger, ...overrides }));
+      return { fake, consumer, calls };
+    }
+    const deleted = (fake: any) => fake.xgroup.getCalls()
+      .filter((c: any) => c.args[0] === 'DELCONSUMER').map((c: any) => c.args[3]);
+
+    it('defaults to removing consumers idle for 24h, checked every 6h', () => {
+      expect(DEFAULT_DEAD_CONSUMER_IDLE_TIME).to.equal(24 * HOUR);
+      expect(DEFAULT_DEAD_CONSUMER_CHECK_INTERVAL).to.equal(6 * HOUR);
+    });
+
+    it('removes only consumers idle beyond 24h with no pending messages, never itself', async () => {
+      const { fake, consumer } = setup([
+        flat('dead', 0, 25 * HOUR),
+        flat('dead-with-pending', 3, 25 * HOUR),
+        flat('recent', 0, 2 * HOUR),
+        flat('alive', 0, 1000),
+        flat('peer-1', 0, 25 * HOUR),
+      ]);
+      await consumer.testCleanupDeadConsumers();
+      expect(fake.xinfo.calledWith('CONSUMERS', 'my-stream', 'my-group')).to.be.true;
+      expect(deleted(fake)).to.deep.equal(['dead']);
+    });
+
+    it('re-checks the pending entries of the consumer right before DELCONSUMER', async () => {
+      const { fake, consumer } = setup([flat('dead', 0, 25 * HOUR)]);
+      await consumer.testCleanupDeadConsumers();
+      expect(fake.xpending.calledWith('my-stream', 'my-group', '-', '+', 1, 'dead')).to.be.true;
+      expect(fake.xpending.calledBefore(fake.xgroup)).to.be.true;
+    });
+
+    it('keeps the consumer when the re-check finds pending messages', async () => {
+      const { fake, consumer, calls } = setup([flat('dead', 0, 25 * HOUR)]);
+      fake.xpending.withArgs('my-stream', 'my-group', '-', '+', 1, 'dead').resolves([['1-0', 'dead', 10, 1]]);
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.deep.equal([]);
+      expect(calls.info).to.have.length(0);
+    });
+
+    it('warns with the count when DELCONSUMER reports discarded pending messages', async () => {
+      const { fake, consumer, calls } = setup([flat('dead', 0, 25 * HOUR)]);
+      fake.xgroup.withArgs('DELCONSUMER').resolves(2);
+      await consumer.testCleanupDeadConsumers();
+      expect(calls.warn.some(args => /discarded 2 pending/.test(args[0]))).to.be.true;
+    });
+
+    it('accepts object-shaped XINFO entries', async () => {
+      const { fake, consumer } = setup([{ name: 'dead', pending: 0, idle: 25 * HOUR }]);
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.deep.equal(['dead']);
+    });
+
+    it('honours a custom deadConsumerIdleTime', async () => {
+      const { fake, consumer } = setup([flat('a', 0, 3 * HOUR), flat('b', 0, HOUR)], { deadConsumerIdleTime: 2 * HOUR });
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.deep.equal(['a']);
+    });
+
+    it('raises a too-low idle threshold to 2 x (readBlockTime + claimIdleTime)', async () => {
+      // floor = 2 * (5000 + 15000) = 40000
+      const { fake, consumer } = setup([flat('a', 0, 30000), flat('b', 0, 50000)], { deadConsumerIdleTime: 1 });
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.deep.equal(['b']);
+    });
+
+    it('is disabled entirely when deadConsumerIdleTime is 0', async () => {
+      const { fake, consumer } = setup([flat('a', 0, 25 * HOUR)], { deadConsumerIdleTime: 0 });
+      await consumer.testCleanupDeadConsumers();
+      await consumer.dispose();
+      expect(fake.xinfo.called).to.be.false;
+    });
+
+    it('is skipped when the client has no xinfo', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      await expect(consumer.testCleanupDeadConsumers()).to.eventually.not.be.rejected;
+      expect(fake.xgroup.called).to.be.false;
+    });
+
+    it('runs at most once every 6 hours by default', async () => {
+      const { fake, consumer } = setup([]);
+      await consumer.testCleanupDeadConsumers();
+      await consumer.testCleanupDeadConsumers();
+      expect(fake.xinfo.calledOnce).to.be.true;
+      consumer.testLastTimeConsumersCleanup = Date.now() - 5 * HOUR;
+      await consumer.testCleanupDeadConsumers();
+      expect(fake.xinfo.calledOnce).to.be.true;
+      consumer.testLastTimeConsumersCleanup = Date.now() - 6 * HOUR - 1;
+      await consumer.testCleanupDeadConsumers();
+      expect(fake.xinfo.calledTwice).to.be.true;
+    });
+
+    it('honours a custom deadConsumerCheckInterval', async () => {
+      const { fake, consumer } = setup([], { deadConsumerCheckInterval: 60 * 1000 });
+      await consumer.testCleanupDeadConsumers();
+      consumer.testLastTimeConsumersCleanup = Date.now() - 61 * 1000;
+      await consumer.testCleanupDeadConsumers();
+      expect(fake.xinfo.calledTwice).to.be.true;
+    });
+
+    it('does not run periodically when deadConsumerCheckInterval is 0', async () => {
+      const { fake, consumer } = setup([], { deadConsumerCheckInterval: 0 });
+      await consumer.testCleanupDeadConsumers();
+      expect(fake.xinfo.called).to.be.false;
+    });
+
+    it('logs and swallows errors', async () => {
+      const { fake, consumer, calls } = setup([]);
+      fake.xinfo.rejects(new Error('NOGROUP'));
+      await expect(consumer.testCleanupDeadConsumers()).to.eventually.not.be.rejected;
+      expect(calls.warn).to.have.length(1);
+    });
+
+    it('runs from the reading loop on startup', async () => {
+      const { fake, consumer } = setup([]);
+      consumer.lastTimePendingCheck = Date.now();
+      fake.xreadgroup.callsFake(async () => { consumer.testDisposing = true; return null; });
+      await consumer.testTryReading();
+      expect(fake.xinfo.calledOnce).to.be.true;
     });
   });
 

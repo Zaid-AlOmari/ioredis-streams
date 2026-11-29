@@ -383,7 +383,8 @@ describe('RedisStreams - consume() and continue()', () => {
     unblock();
     await stopping;
 
-    expect(fakeConsumer.xgroup.calledWith('DELCONSUMER')).to.be.true;
+    // the consumer is not deleted on stop: DELCONSUMER would discard its pending (to be retried) messages
+    expect(fakeConsumer.xgroup.calledWith('DELCONSUMER')).to.be.false;
   });
 
   it('continue() calls start() again on the consumer', async () => {

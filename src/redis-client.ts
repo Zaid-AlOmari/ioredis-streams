@@ -5,6 +5,9 @@ export interface IRedisClient {
   xreadgroup(...args: any[]): Promise<any>;
   xpending(...args: any[]): Promise<any>;
   xclaim(...args: any[]): Promise<any>;
+  // Optional so custom IRedisClient implementations keep compiling (ioredis provides it).
+  // Used by StreamConsumer.cleanupDeadConsumers(); skipped when absent.
+  xinfo?(...args: any[]): Promise<any>;
   xadd(...args: any[]): Promise<any>;
   xack(stream: string, group: string, ...ids: string[]): Promise<number>;
   publish(channel: string, message: string): Promise<number>;

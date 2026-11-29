@@ -43,6 +43,19 @@ export type StreamConfigs = {
   batchSize: number;
   mode: 'parallel' | 'serial';
   maxLen: number;
+  /**
+   * Consumers in the group that have been idle (XINFO CONSUMERS `idle`) longer than this and own no
+   * pending messages are removed from the group (e.g. names left behind by stopped or killed pods).
+   * `0` disables the cleanup. Default: 86400000 (24 hours). Values lower than
+   * `2 × (readBlockTime + claimIdleTime)` are raised to that floor.
+   */
+  deadConsumerIdleTime?: number;
+  /**
+   * How often each consumer runs the dead-consumer cleanup. It also runs once on startup and once when
+   * the consumer is stopped. `0` disables the periodic run (it still runs on stop).
+   * Default: 21600000 (6 hours).
+   */
+  deadConsumerCheckInterval?: number;
 };
 
 export type ConsumerConfigs = StreamConfigs & {
