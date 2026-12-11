@@ -96,6 +96,28 @@ describeIt('StreamConsumer (integration, real Redis)', function () {
     expect(((await admin.xpending(stream, group)) as any[])[0]).to.equal(0);
   });
 
+  it('acks pending entries trimmed out of the stream and still retries the newer failed message', async () => {
+    const reader = newClient();
+    await admin.xgroup('CREATE', stream, group, '$', 'MKSTREAM');
+    for (let i = 0; i < 12; i++) await admin.xadd(stream, '*', 'evt', payload);
+    // a "killed" pod read them all and never acked; then MAXLEN trimmed them out of the stream
+    await reader.xreadgroup('GROUP', group, 'killed', 'COUNT', 100, 'STREAMS', stream, '>');
+    await admin.xtrim(stream, 'MAXLEN', 0);
+    const fresh = await admin.xadd(stream, '*', 'evt', payload);
+    await reader.xreadgroup('GROUP', group, 'killed', 'COUNT', 100, 'STREAMS', stream, '>');
+    expect(((await admin.xpending(stream, group)) as any[])[0]).to.equal(13);
+
+    const processed: string[] = [];
+    const b = makeConsumer('pod-b', async (msgId) => { processed.push(msgId); });
+    await b.init();
+    b.start();
+    await until(() => processed.length > 0, 5000);
+    await until(async () => ((await admin.xpending(stream, group)) as any[])[0] === 0, 5000);
+    await b.dispose();
+
+    expect(processed).to.deep.equal([fresh]);
+  });
+
   it('periodic cleanup removes idle consumers with nothing pending and keeps those with pending messages', async () => {
     const reader = newClient();
     await admin.xgroup('CREATE', stream, group, '$', 'MKSTREAM');

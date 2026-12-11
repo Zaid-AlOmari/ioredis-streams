@@ -8,6 +8,9 @@ export interface IRedisClient {
   // Optional so custom IRedisClient implementations keep compiling (ioredis provides it).
   // Used by StreamConsumer.cleanupDeadConsumers(); skipped when absent.
   xinfo?(...args: any[]): Promise<any>;
+  // Optional for the same reason. Used by StreamConsumer.doClaim() to tell deleted (trimmed) pending
+  // entries from ones another consumer took; without it only Redis < 7 nil replies are acked.
+  xrange?(...args: any[]): Promise<any>;
   xadd(...args: any[]): Promise<any>;
   xack(stream: string, group: string, ...ids: string[]): Promise<number>;
   publish(channel: string, message: string): Promise<number>;
