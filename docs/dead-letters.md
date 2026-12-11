@@ -10,6 +10,16 @@ When a message fails to process and is retried more times than `maxRetries` allo
 4. Each time a message is claimed and retried, Redis increments its delivery counter
 5. When the delivery counter reaches `maxRetries`, the message is written to the dead letter stream and acknowledged (removed from the PEL)
 
+## How Idle Messages Are Claimed
+
+Every `claimIdleTime`, each consumer runs one claim pass over the group's PEL:
+
+- It walks the PEL with a cursor (`XPENDING` pages of 100, at most 10 pages per pass), resuming where the last pass stopped and wrapping to the start at the end. Entries that are not idle yet, or that keep failing, no longer hide the entries behind them.
+- It claims at most `batchSize` live entries per pass.
+- Pending entries whose stream entry no longer exists (trimmed by `maxLen`, or `XDEL`'d) are acknowledged: nobody can process them. Entries older than the stream's first entry are acked without claiming; entries `XCLAIM` returns as nil (Redis < 7) are acked once `XRANGE` confirms they are gone. Each ack is logged at `debug`. An entry `XCLAIM` skipped because another consumer took it is never acked.
+
+Works on Redis 5.0 and later (no `XAUTOCLAIM`, no `XPENDING IDLE`).
+
 ## Configuration
 
 Enable dead letters on the `RedisStreams` instance:

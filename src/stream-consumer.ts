@@ -12,6 +12,46 @@ export type EventProcessor = <T>(
 export const DEFAULT_DEAD_CONSUMER_IDLE_TIME = 24 * 60 * 60 * 1000;
 export const DEFAULT_DEAD_CONSUMER_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 
+/** PEL entries read per XPENDING call during a claim pass (at least `batchSize`). */
+export const CLAIM_SCAN_PAGE_SIZE = 100;
+/** XPENDING pages a single claim pass may scan before giving up until the next pass. */
+export const CLAIM_SCAN_PAGES = 10;
+
+/** Compares two stream ids (`<ms>-<seq>`) numerically. */
+export function compareIds(a: string, b: string): number {
+  const [aMs, aSeq = '0'] = a.split('-');
+  const [bMs, bSeq = '0'] = b.split('-');
+  return compareDecimal(aMs, bMs) || compareDecimal(aSeq, bSeq);
+}
+
+function compareDecimal(a: string, b: string): number {
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function incrementDecimal(n: string): string {
+  const digits = n.split('');
+  for (let i = digits.length - 1; i >= 0; i--) {
+    if (digits[i] !== '9') {
+      digits[i] = String(Number(digits[i]) + 1);
+      return digits.join('');
+    }
+    digits[i] = '0';
+  }
+  return '1' + digits.join('');
+}
+
+const MAX_SEQ = '18446744073709551615';
+
+/**
+ * The smallest stream id after `id`: an inclusive XPENDING start that excludes `id` itself, which works on
+ * Redis 5.0 (the exclusive `(id` form needs 6.2).
+ */
+export function nextStreamId(id: string): string {
+  const [ms, seq = '0'] = id.split('-');
+  return seq === MAX_SEQ ? `${incrementDecimal(ms)}-0` : `${ms}-${incrementDecimal(seq)}`;
+}
+
 // XINFO CONSUMERS returns each consumer as a flat [key, value, key, value, ...] array (RESP2)
 // or as an object (RESP3 / some clients).
 function parseInfoEntry(raw: unknown): Record<string, unknown> {
@@ -107,52 +147,149 @@ export class StreamConsumer {
 
   lastTimePendingCheck = 0;
 
+  /**
+   * Where the next claim pass resumes in the group's pending entries list (PEL). Each pass walks forward
+   * from here, so entries that are not idle yet (or keep failing) cannot hide the entries behind them,
+   * and wraps back to '-' when it reaches the end.
+   */
+  protected claimCursor = '-';
+
+  /**
+   * Claims idle pending entries, at most `batchSize` live ones per pass, scanning up to
+   * `CLAIM_SCAN_PAGES` pages of the PEL from `claimCursor`.
+   *
+   * Pending entries whose stream entry no longer exists (trimmed by MAXLEN, or XDEL'd) are XACKed: no
+   * consumer can ever process them, and on Redis < 7 XCLAIM keeps them in the PEL (it replies nil for
+   * them), so without the ack they pile up there for good. Redis >= 7 drops them from the PEL itself.
+   */
   protected async doClaim(): Promise<boolean> {
     if (this.lastTimePendingCheck + this.config.claimIdleTime >= Date.now()) return false;
 
-    const allPending: [string, string, number, number][] = await this.redis.xpending(
-      this.config.streamName,
-      this.config.groupName,
-      '-', '+', this.config.batchSize!,
+    const { streamName, groupName, claimIdleTime } = this.config;
+    const batchSize = this.config.batchSize!;
+    const pageSize = Math.max(batchSize, CLAIM_SCAN_PAGE_SIZE);
+    const firstEntryId = await this.firstStreamEntryId();
+
+    let progressed = false;
+    let live = 0;
+    for (let page = 0; page < CLAIM_SCAN_PAGES && live < batchSize && !this.disposing; page++) {
+      const pending: [string, string, number, number][] = await this.redis.xpending(
+        streamName, groupName, this.claimCursor, '+', pageSize,
+      );
+      this.lastTimePendingCheck = Date.now();
+      const reachedEnd = !pending || pending.length < pageSize;
+      if (!pending || !pending.length) {
+        this.claimCursor = '-';
+        break;
+      }
+
+      const idle = pending.filter(([, , idleTime]) => idleTime >= claimIdleTime);
+      // Entries older than the stream's first entry were trimmed: ack them without claiming.
+      const trimmed = firstEntryId === undefined
+        ? []
+        : idle.filter(([id]) => firstEntryId === null || compareIds(id, firstEntryId) < 0);
+      if (trimmed.length) {
+        await this.ackDeleted(trimmed.map(([id]) => id), 'trimmed');
+        progressed = true;
+      }
+      const trimmedIds = new Set(trimmed.map(([id]) => id));
+      const candidates = idle.filter(([id]) => !trimmedIds.has(id));
+
+      let lastExamined = pending[pending.length - 1][0];
+      let next = 0;
+      while (next < candidates.length && live < batchSize) {
+        const chunk = candidates.slice(next, next + (batchSize - live));
+        next += chunk.length;
+        const claimed = await this.claimChunk(chunk);
+        live += claimed;
+        progressed = true;
+        if (live >= batchSize) lastExamined = chunk[chunk.length - 1][0];
+      }
+
+      const stoppedMidPage = live >= batchSize && lastExamined !== pending[pending.length - 1][0];
+      this.claimCursor = reachedEnd && !stoppedMidPage ? '-' : nextStreamId(lastExamined);
+      if (reachedEnd) break;
+    }
+
+    return progressed;
+  }
+
+  /**
+   * XCLAIMs `chunk`, dead-letters or buffers what comes back, and acks entries that turn out to be deleted.
+   * Returns how many live (existing) entries were claimed.
+   */
+  protected async claimChunk(chunk: [string, string, number, number][]): Promise<number> {
+    const { streamName, groupName, peerName, claimIdleTime } = this.config;
+    const ids = chunk.map(([id]) => id);
+    const reply: ([string, string[]] | null)[] = await this.redis.xclaim(
+      streamName, groupName, peerName, claimIdleTime, ...ids,
+    ) ?? [];
+
+    const streamsEntries = reply.filter(
+      (entry): entry is [string, string[]] => Array.isArray(entry) && entry.length > 0,
     );
-    this.lastTimePendingCheck = Date.now();
+    const returned = new Set(streamsEntries.map(([id]) => id));
 
-    const result = allPending.filter(([, , idleTime]) => idleTime >= this.config.claimIdleTime);
-    if (!result.length) return false;
+    // Not returned: either deleted from the stream (nil on Redis < 7, omitted on >= 7) or no longer
+    // claimable (acked, or claimed by another consumer meanwhile). Only ack the ones proven deleted.
+    const missing = ids.filter(id => !returned.has(id));
+    if (missing.length) {
+      const deleted = await this.deletedAmong(missing, reply.length === ids.length);
+      if (deleted.length) await this.ackDeleted(deleted, 'deleted');
+    }
 
-    const toBeClaimedMessages = result.map(([id]) => id);
-    const streamsEntries: [string, string[]][] = await this.redis.xclaim(
-      this.config.streamName,
-      this.config.groupName,
-      this.config.peerName,
-      this.config.claimIdleTime,
-      ...toBeClaimedMessages,
+    const threshold = this.config.deadLetters?.maxRetries ?? Number.MAX_VALUE;
+    const deadMessages = chunk.reduce(
+      (acc, [id, , , counter]) => (counter >= threshold && returned.has(id) ? acc.add(id) : acc),
+      new Set<string>(),
     );
-
-    const deadMessages = result.reduce((acc, [id, , , counter]) => {
-      const threshold = this.config.deadLetters?.maxRetries ?? Number.MAX_VALUE;
-      return counter >= threshold ? acc.add(id) : acc;
-    }, new Set<string>());
 
     if (this.config.deadLetters && deadMessages.size) {
       const deadIds = Array.from(deadMessages);
       this.logger.trace('Dead Letters', JSON.stringify(deadIds));
-      const deadEntries = streamsEntries.filter(
-        entry => Array.isArray(entry) && entry.length && deadMessages.has(entry[0]),
-      );
-      await this.publishDeadLetters(...deadEntries);
-      await this.redis.xack(this.config.streamName, this.config.groupName, ...deadIds);
+      await this.publishDeadLetters(...streamsEntries.filter(([id]) => deadMessages.has(id)));
+      await this.redis.xack(streamName, groupName, ...deadIds);
     }
 
-    const goodEntries = streamsEntries.filter(
-      entry => Array.isArray(entry) && entry.length && !deadMessages.has(entry[0]),
-    );
+    const goodEntries = streamsEntries.filter(([id]) => !deadMessages.has(id));
     if (goodEntries.length) {
       this.logger.info('Claimed', goodEntries.length);
       await this.buffer.add(...goodEntries);
     }
+    return streamsEntries.length;
+  }
 
-    return true;
+  /**
+   * The id of the stream's first entry, `null` when the stream is empty, `undefined` when unknown
+   * (the client has no `xrange`).
+   */
+  protected async firstStreamEntryId(): Promise<string | null | undefined> {
+    if (!this.redis.xrange) return undefined;
+    const first: [string, string[]][] = await this.redis.xrange(this.config.streamName, '-', '+', 'COUNT', 1);
+    return first && first.length ? first[0][0] : null;
+  }
+
+  /**
+   * Which of `ids` (not returned by XCLAIM) no longer exist in the stream. Checked one by one with XRANGE;
+   * without `xrange`, falls back to XCLAIM's reply shape: when it has one element per requested id, the
+   * missing ones are exactly its nil elements (Redis < 7).
+   */
+  protected async deletedAmong(ids: string[], replyMatchesRequest: boolean): Promise<string[]> {
+    if (!this.redis.xrange) return replyMatchesRequest ? ids : [];
+    const deleted: string[] = [];
+    for (const id of ids) {
+      const entry = await this.redis.xrange(this.config.streamName, id, id);
+      if (!entry || !entry.length) deleted.push(id);
+    }
+    return deleted;
+  }
+
+  protected async ackDeleted(ids: string[], reason: 'trimmed' | 'deleted'): Promise<void> {
+    await this.redis.xack(this.config.streamName, this.config.groupName, ...ids);
+    this.logger.debug(
+      `Acked ${ids.length} pending message(s) ${reason} from stream '${this.config.streamName}' ` +
+      `(group '${this.config.groupName}'); they cannot be processed`,
+    );
   }
 
   protected async doRead(): Promise<boolean> {
