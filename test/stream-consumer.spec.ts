@@ -294,6 +294,16 @@ describe('StreamConsumer', () => {
       expect(fake2.xack.called).to.be.false;
     });
 
+    it('treats a null XCLAIM reply as nothing claimed and acks nothing that still exists', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves(pel('4-0'));
+      fake.xclaim.resolves(null);
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.true;
+      expect(fake.xrange.calledWith('my-stream', '4-0', '4-0')).to.be.true;
+      expect(fake.xack.called).to.be.false;
+    });
+
     it('does not count deleted entries against the batch', async () => {
       const fake = createFakeRedis();
       fake.xpending.resolves(pel('1-0', '2-0', '3-0', '10-0', '11-0'));
@@ -397,6 +407,8 @@ describe('StreamConsumer', () => {
       expect(compareIds('10-2', '10-10')).to.be.below(0);
       expect(compareIds('10-10', '10-10')).to.equal(0);
       expect(compareIds('11-0', '10-99')).to.be.above(0);
+      expect(compareIds('7', '7-0')).to.equal(0); // a missing sequence counts as 0
+      expect(compareIds('7-1', '7')).to.be.above(0);
     });
   });
 
@@ -738,6 +750,22 @@ describe('StreamConsumer', () => {
       const { fake, consumer } = setup([{ name: 'dead', pending: 0, idle: 25 * HOUR }]);
       await consumer.testCleanupDeadConsumers();
       expect(deleted(fake)).to.deep.equal(['dead']);
+    });
+
+    it('skips malformed and nameless XINFO entries without failing', async () => {
+      const { fake, consumer, calls } = setup([
+        null, 'garbage', 42, { pending: 0, idle: 25 * HOUR }, flat('dead', 0, 25 * HOUR),
+      ]);
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.deep.equal(['dead']);
+      expect(calls.warn).to.be.empty;
+    });
+
+    it('treats a null XINFO reply as no consumers', async () => {
+      const { fake, consumer, calls } = setup(null as any);
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.be.empty;
+      expect(calls.warn).to.be.empty;
     });
 
     it('honours a custom deadConsumerIdleTime', async () => {
