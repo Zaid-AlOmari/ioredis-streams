@@ -194,12 +194,17 @@ export class RedisStreams {
             };
 
             try {
-              const reply = await new Promise<R>(async (resolve, reject) => {
+              const reply = await new Promise<R>((resolve, reject) => {
                 timerId = setTimeout(() => reject(new Error('Timeout')), timeout);
-                await redis.subscribe(channel);
-                msgHandler = (_channel: string, data: string) => resolve(JSON.parse(data)['reply']);
-                redis.on('message', msgHandler);
-                await pipeline.exec();
+                // A failing subscribe/exec rejects right away instead of surfacing as an unhandled
+                // rejection followed by the timeout.
+                Promise.resolve(redis.subscribe(channel))
+                  .then(() => {
+                    msgHandler = (_channel: string, data: string) => resolve(JSON.parse(data)['reply']);
+                    redis.on('message', msgHandler);
+                    return pipeline.exec();
+                  })
+                  .catch(reject);
               });
               return reply;
             } finally {
