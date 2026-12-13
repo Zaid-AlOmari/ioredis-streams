@@ -19,8 +19,12 @@ class T extends StreamConsumer {
 
   async testDoClaim() { return this.doClaim(); }
   get testClaimCursor() { return this.claimCursor; }
+  get testClaimMore() { return this.claimMore; }
+  set testClaimMore(v: boolean) { this.claimMore = v; }
+  get testIdleFilter() { return this.idleFilter; }
+  set testIdleFilter(v: boolean | undefined) { this.idleFilter = v; }
   set testClaimCursor(v: string) { this.claimCursor = v; }
-  async testDoRead() { return this.doRead(); }
+  async testDoRead(block?: boolean) { return this.doRead(block); }
   async testProcessMessage(id: string, message: string[]) { return this.processMessage(id, message); }
   async testTryReading() { return this.tryReading(); }
   async testCleanupDeadConsumers() { return this.cleanupDeadConsumers(); }
@@ -332,8 +336,8 @@ describe('StreamConsumer', () => {
 
       expect(await consumer.testDoClaim()).to.be.true;
 
-      expect(fake.xpending.firstCall.args.slice(2)).to.deep.equal(['-', '+', CLAIM_SCAN_PAGE_SIZE]);
-      expect(fake.xpending.secondCall.args[2]).to.equal(`${CLAIM_SCAN_PAGE_SIZE}-1`); // after the last id
+      expect(fake.xpending.firstCall.args.slice(2)).to.deep.equal(['IDLE', 15000, '-', '+', CLAIM_SCAN_PAGE_SIZE]);
+      expect(fake.xpending.secondCall.args[4]).to.equal(`${CLAIM_SCAN_PAGE_SIZE}-1`); // after the last id
       expect(fake.xclaim.firstCall.args.slice(4)).to.deep.equal(['500-0']);
       expect(consumer.testClaimCursor).to.equal('-'); // reached the end: wrap
     });
@@ -352,7 +356,7 @@ describe('StreamConsumer', () => {
       consumer.lastTimePendingCheck = 0;
       fake.xpending.resolves(page(6, 3, 20000));
       await consumer.testDoClaim();
-      expect(fake.xpending.lastCall.args[2]).to.equal('5-1');
+      expect(fake.xpending.lastCall.args[4]).to.equal('5-1');
       expect(fake.xclaim.lastCall.args.slice(4)).to.deep.equal(['6-0', '7-0', '8-0']);
       expect(consumer.testClaimCursor).to.equal('-');
     });
@@ -390,6 +394,147 @@ describe('StreamConsumer', () => {
       consumer.testClaimCursor = '9-1';
       expect(await consumer.testDoClaim()).to.be.false;
       expect(consumer.testClaimCursor).to.equal('-');
+    });
+  });
+
+  describe('doClaim() continuous claiming (v3)', () => {
+    const page = (from: number, count: number, idle = 20000): [string, string, number, number][] =>
+      Array.from({ length: count }, (_, i) => [`${from + i}-0`, 'peer', idle, 1] as [string, string, number, number]);
+    const claimAll = (fake: FakeRedis) => fake.xclaim.callsFake(async (...args: any[]) =>
+      args.slice(4).map((id: string) => [id, encodedMsg(makeEvent())]));
+
+    it('a pass that fills its batch claims again right away, ignoring the claimIdleTime pacing', async () => {
+      const fake = createFakeRedis();
+      claimAll(fake);
+      fake.xpending.resolves(page(1, 8));
+      const consumer = new T(fake, async () => undefined, makeConfig({ batchSize: 5 }));
+      await consumer.testDoClaim();
+      expect(consumer.testClaimMore).to.be.true;
+
+      fake.xpending.resolves(page(6, 3));
+      expect(await consumer.testDoClaim()).to.be.true; // not gated, although lastTimePendingCheck is fresh
+      expect(fake.xclaim.callCount).to.equal(2);
+      expect(consumer.testClaimMore).to.be.false; // only 3 left: batch not full
+      expect(await consumer.testDoClaim()).to.be.false; // paced again
+      expect(fake.xclaim.callCount).to.equal(2);
+    });
+
+    it('keeps going while a pass hits its page limit clearing trimmed entries', async () => {
+      const fake = createFakeRedis();
+      let from = 1;
+      fake.xpending.callsFake(async () => { const p = page(from, CLAIM_SCAN_PAGE_SIZE); from += CLAIM_SCAN_PAGE_SIZE; return p; });
+      fake.xrange.resolves([]); // stream empty: everything pending was trimmed
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.true;
+      expect(fake.xack.callCount).to.equal(CLAIM_SCAN_PAGES);
+      expect(consumer.testClaimMore).to.be.true;
+    });
+
+    it('does not set claimMore when a pass hits its page limit without progress', async () => {
+      const fake = createFakeRedis();
+      let from = 1;
+      fake.xpending.callsFake(async () => { const p = page(from, CLAIM_SCAN_PAGE_SIZE, 1000); from += CLAIM_SCAN_PAGE_SIZE; return p; });
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.false;
+      expect(consumer.testClaimMore).to.be.false;
+    });
+
+    it('tryReading() alternates claim passes with a non-blocking read while claimMore is set', async () => {
+      const fake = createFakeRedis();
+      claimAll(fake);
+      let passes = 0;
+      fake.xpending.callsFake(async () => (++passes <= 2 ? page(passes * 10, 5) : []));
+      const consumer = new T(fake, async () => undefined, makeConfig({ batchSize: 5 }));
+      const reads: any[][] = [];
+      fake.xreadgroup.callsFake(async (...args: any[]) => {
+        reads.push(args);
+        if (reads.length === 3) consumer.testDisposing = true;
+        return null;
+      });
+
+      await consumer.testTryReading();
+
+      expect(fake.xclaim.callCount).to.equal(2);
+      expect(reads[0]).to.not.include('BLOCK'); // between full passes: non-blocking
+      expect(reads[1]).to.not.include('BLOCK');
+      expect(reads[2]).to.include('BLOCK'); // backlog drained: back to the normal blocking read
+    });
+
+    it('stops right after a claim pass when disposed during it', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      fake.xpending.callsFake(async () => { consumer.testDisposing = true; return []; });
+      await consumer.testTryReading();
+      expect(fake.xreadgroup.called).to.be.false;
+    });
+
+    it('doRead(false) reads without BLOCK', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      await consumer.testDoRead(false);
+      expect(fake.xreadgroup.firstCall.args).to.not.include('BLOCK');
+      await consumer.testDoRead();
+      expect(fake.xreadgroup.secondCall.args).to.include('BLOCK');
+    });
+  });
+
+  describe('doClaim() XPENDING IDLE support detection', () => {
+    it('uses XPENDING IDLE <claimIdleTime> and remembers that the server supports it', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig({ claimIdleTime: 15000 }));
+      await consumer.testDoClaim();
+      expect(fake.xpending.firstCall.args).to.deep.equal(['my-stream', 'my-group', 'IDLE', 15000, '-', '+', CLAIM_SCAN_PAGE_SIZE]);
+      expect(consumer.testIdleFilter).to.be.true;
+    });
+
+    it('falls back to plain XPENDING for good when IDLE is rejected (Redis < 6.2)', async () => {
+      const fake = createFakeRedis();
+      const { logger, calls } = makeLogger();
+      fake.xpending.callsFake(async (...args: any[]) => {
+        if (args[2] === 'IDLE') throw new Error('ERR Invalid stream ID specified as stream command argument');
+        return [['1-0', 'peer', 20000, 1]];
+      });
+      fake.xclaim.resolves([['1-0', encodedMsg(makeEvent())]]);
+      const consumer = new T(fake, async () => undefined, makeConfig({ logger }));
+
+      expect(await consumer.testDoClaim()).to.be.true;
+      expect(consumer.testIdleFilter).to.be.false;
+      expect(calls.info.some(args => String(args[0]).includes('XPENDING IDLE not supported'))).to.be.true;
+
+      consumer.lastTimePendingCheck = 0;
+      fake.xpending.resetHistory();
+      await consumer.testDoClaim();
+      expect(fake.xpending.firstCall.args[2]).to.equal('-'); // straight to plain XPENDING
+    });
+
+    it('rethrows NOGROUP instead of treating it as missing IDLE support', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.rejects(new Error('NOGROUP No such key or consumer group'));
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      let error: any;
+      await consumer.testDoClaim().catch(e => { error = e; });
+      expect(error.message).to.include('NOGROUP');
+      expect(consumer.testIdleFilter).to.be.undefined;
+    });
+
+    it('rethrows later errors once IDLE support is known', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.rejects(new Error('Connection is closed.'));
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      consumer.testIdleFilter = true;
+      let error: any;
+      await consumer.testDoClaim().catch(e => { error = e; });
+      expect(error.message).to.include('Connection is closed');
+      expect(consumer.testIdleFilter).to.be.true;
+    });
+
+    it('handles a non-Error rejection when probing IDLE support', async () => {
+      const fake = createFakeRedis();
+      let first = true;
+      fake.xpending.callsFake(async () => { if (first) { first = false; throw 'weird'; } return []; });
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      await consumer.testDoClaim();
+      expect(consumer.testIdleFilter).to.be.false;
     });
   });
 
@@ -516,14 +661,19 @@ describe('StreamConsumer', () => {
       consumer.lastTimePendingCheck = Date.now(); // skip claim
 
       let unblock!: () => void;
+      let readStarted!: () => void;
+      const blocked = new Promise<void>(r => { readStarted = r; });
       fake.xreadgroup.callsFake(async () => {
+        readStarted();
         await new Promise<void>(r => { unblock = r; });
         return null;
       });
 
       const reading = consumer.testTryReading();
-      await consumer.dispose();
+      await blocked; // dispose() while XREADGROUP is blocked
+      const disposing = consumer.dispose();
       unblock();
+      await disposing;
       await reading;
       expect(consumer.testDisposing).to.be.true;
     });

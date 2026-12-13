@@ -118,6 +118,29 @@ describeIt('StreamConsumer (integration, real Redis)', function () {
     expect(processed).to.deep.equal([fresh]);
   });
 
+  it('drains a retry backlog continuously instead of batchSize per claimIdleTime (v3)', async () => {
+    const reader = newClient();
+    await admin.xgroup('CREATE', stream, group, '$', 'MKSTREAM');
+    const pipe = admin.pipeline();
+    for (let i = 0; i < 300; i++) pipe.xadd(stream, '*', 'evt', payload);
+    await pipe.exec();
+    await reader.xreadgroup('GROUP', group, 'killed', 'COUNT', 300, 'STREAMS', stream, '>');
+    await wait(350); // idle > claimIdleTime (300ms)
+
+    // 2.x pacing (5 per 300ms) would need ~18s for 300 entries
+    let processed = 0;
+    const b = makeConsumer('pod-b', async () => { processed++; });
+    await b.init();
+    const started = Date.now();
+    b.start();
+    await until(() => processed >= 300, 5000);
+    const elapsed = Date.now() - started;
+    await b.dispose();
+
+    expect(elapsed).to.be.below(5000);
+    expect(((await admin.xpending(stream, group)) as any[])[0]).to.equal(0);
+  });
+
   it('periodic cleanup removes idle consumers with nothing pending and keeps those with pending messages', async () => {
     const reader = newClient();
     await admin.xgroup('CREATE', stream, group, '$', 'MKSTREAM');

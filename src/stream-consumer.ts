@@ -131,7 +131,14 @@ export class StreamConsumer {
       await this.cleanupDeadConsumers();
       try {
         const claimedAnything = await this.doClaim();
-        if (claimedAnything && !this.disposing) continue;
+        if (this.disposing) break;
+        if (this.claimMore) {
+          // More idle entries are likely waiting: claim again right away, with one non-blocking read
+          // in between so new messages are not starved while a backlog drains.
+          await this.doRead(false);
+          continue;
+        }
+        if (claimedAnything) continue;
         const dataAvailable = await this.doRead();
         if (dataAvailable && !this.disposing) continue;
       } catch (err: any) {
@@ -155,15 +162,30 @@ export class StreamConsumer {
   protected claimCursor = '-';
 
   /**
+   * Set by a claim pass that filled its batch (or hit its page limit while still clearing entries):
+   * more idle entries are likely waiting, so the next pass runs right away instead of after
+   * `claimIdleTime`. Each entry still waits `claimIdleTime` between deliveries (XCLAIM min-idle-time).
+   */
+  protected claimMore = false;
+
+  /**
+   * Whether the server supports `XPENDING ... IDLE` (Redis >= 6.2): `undefined` until the first claim pass
+   * finds out. With it, Redis skips entries that are not idle yet; without it they are filtered here.
+   */
+  protected idleFilter: boolean | undefined;
+
+  /**
    * Claims idle pending entries, at most `batchSize` live ones per pass, scanning up to
-   * `CLAIM_SCAN_PAGES` pages of the PEL from `claimCursor`.
+   * `CLAIM_SCAN_PAGES` pages of the PEL from `claimCursor`. Runs every `claimIdleTime`, or right away
+   * after a pass that set `claimMore`.
    *
    * Pending entries whose stream entry no longer exists (trimmed by MAXLEN, or XDEL'd) are XACKed: no
    * consumer can ever process them, and on Redis < 7 XCLAIM keeps them in the PEL (it replies nil for
    * them), so without the ack they pile up there for good. Redis >= 7 drops them from the PEL itself.
    */
   protected async doClaim(): Promise<boolean> {
-    if (this.lastTimePendingCheck + this.config.claimIdleTime >= Date.now()) return false;
+    if (!this.claimMore && this.lastTimePendingCheck + this.config.claimIdleTime >= Date.now()) return false;
+    this.claimMore = false;
 
     const { streamName, groupName, claimIdleTime } = this.config;
     const batchSize = this.config.batchSize!;
@@ -172,12 +194,13 @@ export class StreamConsumer {
 
     let progressed = false;
     let live = 0;
-    for (let page = 0; page < CLAIM_SCAN_PAGES && live < batchSize && !this.disposing; page++) {
-      const pending: [string, string, number, number][] = await this.redis.xpending(
-        streamName, groupName, this.claimCursor, '+', pageSize,
-      );
+    let pages = 0;
+    let reachedEnd = false;
+    while (pages < CLAIM_SCAN_PAGES && live < batchSize && !this.disposing) {
+      pages++;
+      const pending = await this.pendingPage(this.claimCursor, pageSize);
       this.lastTimePendingCheck = Date.now();
-      const reachedEnd = !pending || pending.length < pageSize;
+      reachedEnd = !pending || pending.length < pageSize;
       if (!pending || !pending.length) {
         this.claimCursor = '-';
         break;
@@ -211,7 +234,29 @@ export class StreamConsumer {
       if (reachedEnd) break;
     }
 
+    this.claimMore = !this.disposing && (live >= batchSize || (progressed && !reachedEnd && pages >= CLAIM_SCAN_PAGES));
     return progressed;
+  }
+
+  /**
+   * One page of the PEL from `start`. Uses `XPENDING ... IDLE` when the server supports it (Redis >= 6.2),
+   * so Redis skips entries that are not idle yet; the first unsupported reply switches to plain XPENDING.
+   */
+  protected async pendingPage(start: string, count: number): Promise<[string, string, number, number][]> {
+    const { streamName, groupName, claimIdleTime } = this.config;
+    if (this.idleFilter !== false) {
+      try {
+        const page = await this.redis.xpending(streamName, groupName, 'IDLE', claimIdleTime, start, '+', count);
+        this.idleFilter = true;
+        return page;
+      } catch (err: any) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (this.idleFilter === true || message.includes('NOGROUP')) throw err;
+        this.idleFilter = false;
+        this.logger.info(`XPENDING IDLE not supported (Redis < 6.2), filtering idle entries client-side: ${message}`);
+      }
+    }
+    return this.redis.xpending(streamName, groupName, start, '+', count);
   }
 
   /**
@@ -292,12 +337,12 @@ export class StreamConsumer {
     );
   }
 
-  protected async doRead(): Promise<boolean> {
+  protected async doRead(block = true): Promise<boolean> {
     const streamsEntries: [string, [string, string[]][]][] = await this.redis.xreadgroup(
       'GROUP', this.config.groupName,
       this.config.peerName,
       'COUNT', this.config.batchSize,
-      'BLOCK', this.config.readBlockTime,
+      ...(block ? ['BLOCK', this.config.readBlockTime] : []),
       'STREAMS', this.config.streamName,
       this.checkBacklog ? this.lastReadId : '>',
     );
