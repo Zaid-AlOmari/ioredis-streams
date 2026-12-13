@@ -6,6 +6,7 @@ export type FakeRedis = IRedisClient & {
   xreadgroup: sinon.SinonStub;
   xpending: sinon.SinonStub;
   xclaim: sinon.SinonStub;
+  xrange: sinon.SinonStub;
   xadd: sinon.SinonStub;
   xack: sinon.SinonStub;
   publish: sinon.SinonStub;
@@ -45,6 +46,9 @@ export function createFakeRedis(): FakeRedis {
   client.xreadgroup = sinon.stub().resolves(null);
   client.xpending = sinon.stub().resolves([]);
   client.xclaim = sinon.stub().resolves([]);
+  // Default: the stream's first entry is 0-1 and every entry asked for by id exists.
+  client.xrange = sinon.stub().callsFake(async (_stream: string, start: string) =>
+    (start === '-' ? [['0-1', ['k', 'v']]] : [[start, ['k', 'v']]]));
   client.xadd = sinon.stub().callsFake(() => client);
   client.xack = sinon.stub().resolves(1);
   client.publish = sinon.stub().resolves(1);

@@ -211,8 +211,8 @@ describe('RedisStreams - produce()', () => {
   it('cleanup skips redis.off when subscribe rejects before the message handler is attached', async () => {
     const fakeProducer = createFakeRedis();
     const fakeConsumer = createFakeRedis();
-    // subscribe rejects inside the async promise executor — the error is swallowed by the async
-    // function, so the outer promise times out. msgHandler is never set, so cleanup runs without it.
+    // subscribe rejects: wait() rejects with that error right away (not a timeout). msgHandler is
+    // never set, so cleanup runs without it.
     fakeConsumer.subscribe.rejects(new Error('subscribe failed'));
 
     const fakePipe = fakeProducer.pipeline();
@@ -221,10 +221,24 @@ describe('RedisStreams - produce()', () => {
     const rs = new TestRedisStreams(fakeProducer, [createFakeRedis(), fakeConsumer]);
     const stream = rs.group('g').stream('s');
     const waitEvent = { name: 'ping', v: '1', data: {}, time: 1, wait: { source: 'svc' } };
-    // use a 1ms timeout — subscribe error is swallowed; timer fires instead
-    await expect((stream.produce(waitEvent) as any).wait(1)).to.be.rejectedWith('Timeout');
+    await expect((stream.produce(waitEvent) as any).wait(5000)).to.be.rejectedWith('subscribe failed');
     // cleanup ran: msgHandler was undefined, so off() was NOT called
     expect(fakeConsumer.off.called).to.be.false;
+  });
+
+  it('rejects with the pipeline error when publishing the wait event fails', async () => {
+    const fakeProducer = createFakeRedis();
+    const fakeConsumer = createFakeRedis();
+    const fakePipe = fakeProducer.pipeline();
+    (fakePipe.exec as sinon.SinonStub).rejects(new Error('exec failed'));
+    fakeProducer.pipeline.callsFake(() => fakePipe);
+
+    const rs = new TestRedisStreams(fakeProducer, [createFakeRedis(), fakeConsumer]);
+    const stream = rs.group('g').stream('s');
+    const waitEvent = { name: 'ping', v: '1', data: {}, time: 1, wait: { source: 'svc' } };
+    await expect((stream.produce(waitEvent) as any).wait(5000)).to.be.rejectedWith('exec failed');
+    expect(fakeConsumer.off.called).to.be.true; // the handler was attached, then removed
+    expect(fakeConsumer.disconnect.called).to.be.true;
   });
 
   it('rejects with Timeout error when the reply does not arrive in time', async () => {

@@ -80,7 +80,6 @@ export type ConsumeFunctions = {
 
 type NamedEvent<T, N extends string> = IEvent<T> & { name: N };
 type NamedWaitEvent<T, N extends string, ReplyType = any> = IWaitEvent<T> & { name: N };
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
 type _ReplyType = any; // kept for NamedWaitEvent ReplyType usage below
 
 export type ProduceFunc = (...events: IEvent<any>[]) => {

@@ -3,6 +3,7 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import {
   StreamConsumer, EventProcessor, DEFAULT_DEAD_CONSUMER_IDLE_TIME, DEFAULT_DEAD_CONSUMER_CHECK_INTERVAL,
+  CLAIM_SCAN_PAGE_SIZE, CLAIM_SCAN_PAGES, compareIds, nextStreamId,
 } from '../src/stream-consumer';
 import { ConsumerConfigs, IEvent, IWaitEvent } from '../src/types';
 import { createFakeRedis, FakeRedis } from './helpers/fake-redis';
@@ -17,7 +18,13 @@ class T extends StreamConsumer {
   set testCheckBacklog(v: boolean) { this.checkBacklog = v; }
 
   async testDoClaim() { return this.doClaim(); }
-  async testDoRead() { return this.doRead(); }
+  get testClaimCursor() { return this.claimCursor; }
+  get testClaimMore() { return this.claimMore; }
+  set testClaimMore(v: boolean) { this.claimMore = v; }
+  get testIdleFilter() { return this.idleFilter; }
+  set testIdleFilter(v: boolean | undefined) { this.idleFilter = v; }
+  set testClaimCursor(v: string) { this.claimCursor = v; }
+  async testDoRead(block?: boolean) { return this.doRead(block); }
   async testProcessMessage(id: string, message: string[]) { return this.processMessage(id, message); }
   async testTryReading() { return this.tryReading(); }
   async testCleanupDeadConsumers() { return this.cleanupDeadConsumers(); }
@@ -26,7 +33,7 @@ class T extends StreamConsumer {
 }
 
 function makeLogger() {
-  const calls: Record<string, any[][]> = { trace: [], info: [], warn: [], error: [] };
+  const calls: Record<string, any[][]> = { trace: [], debug: [], info: [], warn: [], error: [] };
   const logger: any = {};
   for (const level of Object.keys(calls)) logger[level] = (...args: any[]) => { calls[level].push(args); };
   return { logger, calls };
@@ -220,6 +227,336 @@ describe('StreamConsumer', () => {
     });
   });
 
+  describe('doClaim() with deleted (trimmed) pending entries', () => {
+    const idle = 20000;
+    const pel = (...ids: string[]): [string, string, number, number][] => ids.map(id => [id, 'peer', idle, 1]);
+
+    it('acks idle pending entries older than the first stream entry without claiming them', async () => {
+      const fake = createFakeRedis();
+      const { logger, calls } = makeLogger();
+      fake.xpending.resolves(pel('1-0', '2-0', '5-0'));
+      fake.xrange.callsFake(async (_s: string, start: string) =>
+        (start === '-' ? [['3-0', ['k', 'v']]] : [[start, ['k', 'v']]]));
+      fake.xclaim.resolves([['5-0', encodedMsg(makeEvent())]]);
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig({ logger }));
+
+      expect(await consumer.testDoClaim()).to.be.true;
+
+      expect(fake.xack.firstCall.args).to.deep.equal(['my-stream', 'my-group', '1-0', '2-0']);
+      expect(fake.xclaim.calledOnce).to.be.true;
+      expect(fake.xclaim.firstCall.args.slice(4)).to.deep.equal(['5-0']);
+      expect(calls.debug.length).to.equal(1);
+    });
+
+    it('acks every idle pending entry when the stream is empty', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves(pel('1-0', '2-0'));
+      fake.xrange.resolves([]);
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.true;
+      expect(fake.xack.firstCall.args.slice(2)).to.deep.equal(['1-0', '2-0']);
+      expect(fake.xclaim.called).to.be.false;
+    });
+
+    it('acks entries XCLAIM replies nil for (Redis < 7) once XRANGE confirms they are gone', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves(pel('4-0', '5-0'));
+      fake.xclaim.resolves([null, ['5-0', encodedMsg(makeEvent())]]);
+      fake.xrange.callsFake(async (_s: string, start: string) =>
+        (start === '-' ? [['3-0', ['k', 'v']]] : start === '4-0' ? [] : [[start, ['k', 'v']]]));
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig());
+      await consumer.testDoClaim();
+      expect(fake.xack.calledOnce).to.be.true;
+      expect(fake.xack.firstCall.args.slice(2)).to.deep.equal(['4-0']);
+    });
+
+    it('does not ack an entry XCLAIM skipped because another consumer took it (it still exists)', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves(pel('4-0', '5-0'));
+      fake.xclaim.resolves([['5-0', encodedMsg(makeEvent())]]); // 4-0 omitted: no longer idle
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig());
+      await consumer.testDoClaim();
+      expect(fake.xrange.calledWith('my-stream', '4-0', '4-0')).to.be.true;
+      expect(fake.xack.called).to.be.false;
+    });
+
+    it('without xrange, acks nil replies only when the reply lines up with the request', async () => {
+      const fake = createFakeRedis();
+      delete (fake as any).xrange;
+      fake.xpending.resolves(pel('4-0', '5-0'));
+      fake.xclaim.resolves([null, ['5-0', encodedMsg(makeEvent())]]);
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig());
+      await consumer.testDoClaim();
+      expect(fake.xack.firstCall.args.slice(2)).to.deep.equal(['4-0']);
+
+      const fake2 = createFakeRedis();
+      delete (fake2 as any).xrange;
+      fake2.xpending.resolves(pel('4-0', '5-0', '6-0'));
+      fake2.xclaim.resolves([null, ['5-0', encodedMsg(makeEvent())]]); // one id omitted: ambiguous
+      const consumer2 = new T(fake2, async () => { throw new Error('keep pending'); }, makeConfig());
+      await consumer2.testDoClaim();
+      expect(fake2.xack.called).to.be.false;
+    });
+
+    it('treats a null XCLAIM reply as nothing claimed and acks nothing that still exists', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves(pel('4-0'));
+      fake.xclaim.resolves(null);
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.true;
+      expect(fake.xrange.calledWith('my-stream', '4-0', '4-0')).to.be.true;
+      expect(fake.xack.called).to.be.false;
+    });
+
+    it('does not count deleted entries against the batch', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves(pel('1-0', '2-0', '3-0', '10-0', '11-0'));
+      fake.xrange.callsFake(async (_s: string, start: string) =>
+        (start === '-' ? [['10-0', ['k', 'v']]] : [[start, ['k', 'v']]]));
+      fake.xclaim.callsFake(async (...args: any[]) =>
+        args.slice(4).map((id: string) => [id, encodedMsg(makeEvent())]));
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig({ batchSize: 2 }));
+      await consumer.testDoClaim();
+      expect(fake.xclaim.firstCall.args.slice(4)).to.deep.equal(['10-0', '11-0']);
+    });
+  });
+
+  describe('doClaim() cursor over the pending entries list', () => {
+    const page = (from: number, count: number, idle: number): [string, string, number, number][] =>
+      Array.from({ length: count }, (_, i) => [`${from + i}-0`, 'peer', idle, 1] as [string, string, number, number]);
+    const claimAll = (fake: FakeRedis) => fake.xclaim.callsFake(async (...args: any[]) =>
+      args.slice(4).map((id: string) => [id, encodedMsg(makeEvent())]));
+
+    it('moves past a full page of not-yet-idle entries to claim idle ones behind them', async () => {
+      const fake = createFakeRedis();
+      claimAll(fake);
+      fake.xpending.onFirstCall().resolves(page(1, CLAIM_SCAN_PAGE_SIZE, 1000));
+      fake.xpending.onSecondCall().resolves([['500-0', 'peer', 20000, 1]]);
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig());
+
+      expect(await consumer.testDoClaim()).to.be.true;
+
+      expect(fake.xpending.firstCall.args.slice(2)).to.deep.equal(['IDLE', 15000, '-', '+', CLAIM_SCAN_PAGE_SIZE]);
+      expect(fake.xpending.secondCall.args[4]).to.equal(`${CLAIM_SCAN_PAGE_SIZE}-1`); // after the last id
+      expect(fake.xclaim.firstCall.args.slice(4)).to.deep.equal(['500-0']);
+      expect(consumer.testClaimCursor).to.equal('-'); // reached the end: wrap
+    });
+
+    it('stops at batchSize live entries and resumes right after the last claimed one', async () => {
+      const fake = createFakeRedis();
+      claimAll(fake);
+      fake.xpending.resolves(page(1, 8, 20000));
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig({ batchSize: 5 }));
+
+      await consumer.testDoClaim();
+      expect(fake.xclaim.callCount).to.equal(1);
+      expect(fake.xclaim.firstCall.args.slice(4)).to.deep.equal(['1-0', '2-0', '3-0', '4-0', '5-0']);
+      expect(consumer.testClaimCursor).to.equal('5-1');
+
+      consumer.lastTimePendingCheck = 0;
+      fake.xpending.resolves(page(6, 3, 20000));
+      await consumer.testDoClaim();
+      expect(fake.xpending.lastCall.args[4]).to.equal('5-1');
+      expect(fake.xclaim.lastCall.args.slice(4)).to.deep.equal(['6-0', '7-0', '8-0']);
+      expect(consumer.testClaimCursor).to.equal('-');
+    });
+
+    it('claims again in chunks when some ids were taken by another consumer meanwhile', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves(page(1, 4, 20000));
+      fake.xclaim.onFirstCall().resolves([['1-0', encodedMsg(makeEvent())]]); // 2-0 taken by someone else
+      fake.xclaim.onSecondCall().resolves([['3-0', encodedMsg(makeEvent())]]);
+      const consumer = new T(fake, async () => { throw new Error('keep pending'); }, makeConfig({ batchSize: 2 }));
+      await consumer.testDoClaim();
+      expect(fake.xclaim.firstCall.args.slice(4)).to.deep.equal(['1-0', '2-0']);
+      expect(fake.xclaim.secondCall.args.slice(4)).to.deep.equal(['3-0']);
+      expect(consumer.testClaimCursor).to.equal('3-1');
+    });
+
+    it(`scans at most ${CLAIM_SCAN_PAGES} pages per pass and keeps the cursor for the next pass`, async () => {
+      const fake = createFakeRedis();
+      let from = 1;
+      fake.xpending.callsFake(async () => {
+        const p = page(from, CLAIM_SCAN_PAGE_SIZE, 1000);
+        from += CLAIM_SCAN_PAGE_SIZE;
+        return p;
+      });
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.false;
+      expect(fake.xpending.callCount).to.equal(CLAIM_SCAN_PAGES);
+      expect(consumer.testClaimCursor).to.equal(`${CLAIM_SCAN_PAGES * CLAIM_SCAN_PAGE_SIZE}-1`);
+    });
+
+    it('resets the cursor when the pending list is empty from the cursor on', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.resolves([]);
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      consumer.testClaimCursor = '9-1';
+      expect(await consumer.testDoClaim()).to.be.false;
+      expect(consumer.testClaimCursor).to.equal('-');
+    });
+  });
+
+  describe('doClaim() continuous claiming (v3)', () => {
+    const page = (from: number, count: number, idle = 20000): [string, string, number, number][] =>
+      Array.from({ length: count }, (_, i) => [`${from + i}-0`, 'peer', idle, 1] as [string, string, number, number]);
+    const claimAll = (fake: FakeRedis) => fake.xclaim.callsFake(async (...args: any[]) =>
+      args.slice(4).map((id: string) => [id, encodedMsg(makeEvent())]));
+
+    it('a pass that fills its batch claims again right away, ignoring the claimIdleTime pacing', async () => {
+      const fake = createFakeRedis();
+      claimAll(fake);
+      fake.xpending.resolves(page(1, 8));
+      const consumer = new T(fake, async () => undefined, makeConfig({ batchSize: 5 }));
+      await consumer.testDoClaim();
+      expect(consumer.testClaimMore).to.be.true;
+
+      fake.xpending.resolves(page(6, 3));
+      expect(await consumer.testDoClaim()).to.be.true; // not gated, although lastTimePendingCheck is fresh
+      expect(fake.xclaim.callCount).to.equal(2);
+      expect(consumer.testClaimMore).to.be.false; // only 3 left: batch not full
+      expect(await consumer.testDoClaim()).to.be.false; // paced again
+      expect(fake.xclaim.callCount).to.equal(2);
+    });
+
+    it('keeps going while a pass hits its page limit clearing trimmed entries', async () => {
+      const fake = createFakeRedis();
+      let from = 1;
+      fake.xpending.callsFake(async () => { const p = page(from, CLAIM_SCAN_PAGE_SIZE); from += CLAIM_SCAN_PAGE_SIZE; return p; });
+      fake.xrange.resolves([]); // stream empty: everything pending was trimmed
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.true;
+      expect(fake.xack.callCount).to.equal(CLAIM_SCAN_PAGES);
+      expect(consumer.testClaimMore).to.be.true;
+    });
+
+    it('does not set claimMore when a pass hits its page limit without progress', async () => {
+      const fake = createFakeRedis();
+      let from = 1;
+      fake.xpending.callsFake(async () => { const p = page(from, CLAIM_SCAN_PAGE_SIZE, 1000); from += CLAIM_SCAN_PAGE_SIZE; return p; });
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      expect(await consumer.testDoClaim()).to.be.false;
+      expect(consumer.testClaimMore).to.be.false;
+    });
+
+    it('tryReading() alternates claim passes with a non-blocking read while claimMore is set', async () => {
+      const fake = createFakeRedis();
+      claimAll(fake);
+      let passes = 0;
+      fake.xpending.callsFake(async () => (++passes <= 2 ? page(passes * 10, 5) : []));
+      const consumer = new T(fake, async () => undefined, makeConfig({ batchSize: 5 }));
+      const reads: any[][] = [];
+      fake.xreadgroup.callsFake(async (...args: any[]) => {
+        reads.push(args);
+        if (reads.length === 3) consumer.testDisposing = true;
+        return null;
+      });
+
+      await consumer.testTryReading();
+
+      expect(fake.xclaim.callCount).to.equal(2);
+      expect(reads[0]).to.not.include('BLOCK'); // between full passes: non-blocking
+      expect(reads[1]).to.not.include('BLOCK');
+      expect(reads[2]).to.include('BLOCK'); // backlog drained: back to the normal blocking read
+    });
+
+    it('stops right after a claim pass when disposed during it', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      fake.xpending.callsFake(async () => { consumer.testDisposing = true; return []; });
+      await consumer.testTryReading();
+      expect(fake.xreadgroup.called).to.be.false;
+    });
+
+    it('doRead(false) reads without BLOCK', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      await consumer.testDoRead(false);
+      expect(fake.xreadgroup.firstCall.args).to.not.include('BLOCK');
+      await consumer.testDoRead();
+      expect(fake.xreadgroup.secondCall.args).to.include('BLOCK');
+    });
+  });
+
+  describe('doClaim() XPENDING IDLE support detection', () => {
+    it('uses XPENDING IDLE <claimIdleTime> and remembers that the server supports it', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig({ claimIdleTime: 15000 }));
+      await consumer.testDoClaim();
+      expect(fake.xpending.firstCall.args).to.deep.equal(['my-stream', 'my-group', 'IDLE', 15000, '-', '+', CLAIM_SCAN_PAGE_SIZE]);
+      expect(consumer.testIdleFilter).to.be.true;
+    });
+
+    it('falls back to plain XPENDING for good when IDLE is rejected (Redis < 6.2)', async () => {
+      const fake = createFakeRedis();
+      const { logger, calls } = makeLogger();
+      fake.xpending.callsFake(async (...args: any[]) => {
+        if (args[2] === 'IDLE') throw new Error('ERR Invalid stream ID specified as stream command argument');
+        return [['1-0', 'peer', 20000, 1]];
+      });
+      fake.xclaim.resolves([['1-0', encodedMsg(makeEvent())]]);
+      const consumer = new T(fake, async () => undefined, makeConfig({ logger }));
+
+      expect(await consumer.testDoClaim()).to.be.true;
+      expect(consumer.testIdleFilter).to.be.false;
+      expect(calls.info.some(args => String(args[0]).includes('XPENDING IDLE not supported'))).to.be.true;
+
+      consumer.lastTimePendingCheck = 0;
+      fake.xpending.resetHistory();
+      await consumer.testDoClaim();
+      expect(fake.xpending.firstCall.args[2]).to.equal('-'); // straight to plain XPENDING
+    });
+
+    it('rethrows NOGROUP instead of treating it as missing IDLE support', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.rejects(new Error('NOGROUP No such key or consumer group'));
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      let error: any;
+      await consumer.testDoClaim().catch(e => { error = e; });
+      expect(error.message).to.include('NOGROUP');
+      expect(consumer.testIdleFilter).to.be.undefined;
+    });
+
+    it('rethrows later errors once IDLE support is known', async () => {
+      const fake = createFakeRedis();
+      fake.xpending.rejects(new Error('Connection is closed.'));
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      consumer.testIdleFilter = true;
+      let error: any;
+      await consumer.testDoClaim().catch(e => { error = e; });
+      expect(error.message).to.include('Connection is closed');
+      expect(consumer.testIdleFilter).to.be.true;
+    });
+
+    it('handles a non-Error rejection when probing IDLE support', async () => {
+      const fake = createFakeRedis();
+      let first = true;
+      fake.xpending.callsFake(async () => { if (first) { first = false; throw 'weird'; } return []; });
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      await consumer.testDoClaim();
+      expect(consumer.testIdleFilter).to.be.false;
+    });
+  });
+
+  describe('stream id helpers', () => {
+    it('nextStreamId increments the sequence, carrying into the ms part at the max sequence', () => {
+      expect(nextStreamId('5-9')).to.equal('5-10');
+      expect(nextStreamId('1700000000000-0')).to.equal('1700000000000-1');
+      expect(nextStreamId('5-18446744073709551615')).to.equal('6-0');
+      expect(nextStreamId('99-18446744073709551615')).to.equal('100-0');
+      expect(nextStreamId('7')).to.equal('7-1');
+    });
+
+    it('compareIds compares numerically, not lexically', () => {
+      expect(compareIds('9-0', '10-0')).to.be.below(0);
+      expect(compareIds('10-2', '10-10')).to.be.below(0);
+      expect(compareIds('10-10', '10-10')).to.equal(0);
+      expect(compareIds('11-0', '10-99')).to.be.above(0);
+      expect(compareIds('7', '7-0')).to.equal(0); // a missing sequence counts as 0
+      expect(compareIds('7-1', '7')).to.be.above(0);
+    });
+  });
+
   describe('doRead()', () => {
     it('passes the lastReadId when checkBacklog is true', async () => {
       const fake = createFakeRedis();
@@ -324,14 +661,19 @@ describe('StreamConsumer', () => {
       consumer.lastTimePendingCheck = Date.now(); // skip claim
 
       let unblock!: () => void;
+      let readStarted!: () => void;
+      const blocked = new Promise<void>(r => { readStarted = r; });
       fake.xreadgroup.callsFake(async () => {
+        readStarted();
         await new Promise<void>(r => { unblock = r; });
         return null;
       });
 
       const reading = consumer.testTryReading();
-      await consumer.dispose();
+      await blocked; // dispose() while XREADGROUP is blocked
+      const disposing = consumer.dispose();
       unblock();
+      await disposing;
       await reading;
       expect(consumer.testDisposing).to.be.true;
     });
@@ -558,6 +900,22 @@ describe('StreamConsumer', () => {
       const { fake, consumer } = setup([{ name: 'dead', pending: 0, idle: 25 * HOUR }]);
       await consumer.testCleanupDeadConsumers();
       expect(deleted(fake)).to.deep.equal(['dead']);
+    });
+
+    it('skips malformed and nameless XINFO entries without failing', async () => {
+      const { fake, consumer, calls } = setup([
+        null, 'garbage', 42, { pending: 0, idle: 25 * HOUR }, flat('dead', 0, 25 * HOUR),
+      ]);
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.deep.equal(['dead']);
+      expect(calls.warn).to.be.empty;
+    });
+
+    it('treats a null XINFO reply as no consumers', async () => {
+      const { fake, consumer, calls } = setup(null as any);
+      await consumer.testCleanupDeadConsumers();
+      expect(deleted(fake)).to.be.empty;
+      expect(calls.warn).to.be.empty;
     });
 
     it('honours a custom deadConsumerIdleTime', async () => {

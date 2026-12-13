@@ -10,6 +10,16 @@ When a message fails to process and is retried more times than `maxRetries` allo
 4. Each time a message is claimed and retried, Redis increments its delivery counter
 5. When the delivery counter reaches `maxRetries`, the message is written to the dead letter stream and acknowledged (removed from the PEL)
 
+## How Idle Messages Are Claimed
+
+Each consumer runs claim passes over the group's PEL:
+
+- **When:** every `claimIdleTime`, and right away again after a pass that filled its batch (or hit its page limit while still clearing entries), so a backlog drains as fast as the handler processes it. Between such passes the consumer does one non-blocking read of new messages, so fresh traffic is not starved while a backlog drains. Each message still waits at least `claimIdleTime` between deliveries (`XCLAIM` min-idle-time), so a failing message is not retried in a tight loop.
+- **What:** it walks the PEL with a cursor (pages of 100, at most 10 pages per pass), resuming where the last pass stopped and wrapping to the start at the end. On Redis >= 6.2 it uses `XPENDING ... IDLE <claimIdleTime>`, so Redis skips entries that are not idle yet; on older servers it detects the error once and filters client-side. It claims at most `batchSize` live entries per pass.
+- **Deleted entries:** pending entries whose stream entry no longer exists (trimmed by `maxLen`, or `XDEL`'d) are acknowledged: nobody can process them. Entries older than the stream's first entry are acked without claiming; entries `XCLAIM` returns as nil (Redis < 7) are acked once `XRANGE` confirms they are gone. Each ack is logged at `debug`. An entry `XCLAIM` skipped because another consumer took it is never acked.
+
+Works on Redis 5.0 and later. Cost note: `XPENDING ... IDLE` walks the PEL inside Redis until it finds enough idle entries; measured on Redis 7.2, about 46 ms per million entries that are not idle yet (only reached with very high in-flight volume).
+
 ## Configuration
 
 Enable dead letters on the `RedisStreams` instance:
@@ -111,7 +121,7 @@ dlqStream.handle('deadMessage', async (id, event: DeadLetterEvent) => {
 The `claimIdleTime` stream config controls how long a message must be idle before it can be claimed. Combined with `maxRetries`, this determines the total time before a message is dead-lettered:
 
 ```
-max time before dead letter ≈ maxRetries × claimIdleTime
+min time before dead letter ≈ maxRetries × claimIdleTime
 ```
 
 Example with defaults (`maxRetries: 3`, `claimIdleTime: 15000ms`):
