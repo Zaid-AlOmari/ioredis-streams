@@ -36,6 +36,43 @@ describe('ConsumerBuffer', () => {
       expect(acked).to.have.members(['1', '2']);
     });
 
+    it('acks a fast message without waiting for a slow one in the same batch', async () => {
+      const acked: string[] = [];
+      let releaseSlow!: () => void;
+      const slow = new Promise<void>(r => { releaseSlow = r; });
+      const buf = new ConsumerBuffer(makeConfigs({
+        mode: 'parallel',
+        process: async (id) => { if (id === 'slow') await slow; },
+        ack: async (...ids) => { acked.push(...ids); },
+      }));
+      const done = buf.add(['fast', ['e', '{}']], ['slow', ['e', '{}']]);
+      await new Promise(r => setTimeout(r, 20));
+      expect(acked).to.deep.equal(['fast']); // acked while 'slow' is still running
+      releaseSlow();
+      await done;
+      expect(acked).to.deep.equal(['fast', 'slow']);
+    });
+
+    it('shares one XACK between messages that finish in the same turn', async () => {
+      const ackCalls: string[][] = [];
+      const buf = new ConsumerBuffer(makeConfigs({
+        mode: 'parallel',
+        ack: async (...ids) => { ackCalls.push(ids); },
+      }));
+      await buf.add(['1', ['e', '{}']], ['2', ['e', '{}']], ['3', ['e', '{}']]);
+      expect(ackCalls).to.deep.equal([['1', '2', '3']]);
+    });
+
+    it('rejects add() when the XACK fails', async () => {
+      const buf = new ConsumerBuffer(makeConfigs({
+        mode: 'parallel',
+        ack: async () => { throw new Error('ack failed'); },
+      }));
+      let error: any;
+      await buf.add(['1', ['e', '{}']]).catch(e => { error = e; });
+      expect(error.message).to.equal('ack failed');
+    });
+
     it('does not ACK messages whose processing throws', async () => {
       const acked: string[] = [];
       const buf = new ConsumerBuffer(makeConfigs({

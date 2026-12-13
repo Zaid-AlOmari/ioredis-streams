@@ -311,26 +311,28 @@ stay pending and the other consumers retry them, exactly as when a pod crashes.
 Names of stopped or killed consumers are cleaned up by the live consumers: every
 `deadConsumerCheckInterval` (default 6 hours), on startup and on `stop()`, consumers
 idle for more than `deadConsumerIdleTime` (default 24 hours) that own no pending
-messages are removed. The consumer name (`peerName`) must be unique per running
-process (stable StatefulSet pod names are fine). **Always `await` `stop()`** before
-the process exits (e.g. on pod termination).
+messages are removed. The consumer name (`consumerName`, default `peerName`) must be
+unique per running process (pod names are fine). **Always `await` `streams.close()`**
+before the process exits (e.g. on pod termination): it stops every consumer, then closes
+every connection.
 
 ```ts
+import { hostname } from 'os';
 import { RedisStreams, event } from 'ioredis-streams';
 
-const streams = new RedisStreams('my-service');
+const streams = new RedisStreams('my-service', { consumerName: hostname() });
 const stream = streams.group('workers').stream('tasks');
 
 stream.handle('task.run', async (id, event) => {
   await runTask(event.data);
 });
 
-const { stop } = await stream.consume();
+await stream.consume();
 
 // Graceful shutdown on SIGTERM / SIGINT (e.g. Kubernetes pod termination)
 const shutdown = async () => {
   console.log('Shutting down...');
-  await stop(); // finishes in-flight work; pending (failed) messages stay retryable
+  await streams.close(); // finishes in-flight work, then closes connections; failed messages stay retryable
   process.exit(0);
 };
 

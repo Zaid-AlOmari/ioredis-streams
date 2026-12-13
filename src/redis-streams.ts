@@ -1,4 +1,5 @@
 import loggerFactory from '@log4js-node/log4js-api';
+import { randomBytes } from 'crypto';
 import { IRedisClient, RedisConfig, getDefaultRedisConfigs, getNewRedisClient, parseClusterString } from './redis-client';
 import { StreamConsumer, EventProcessor } from './stream-consumer';
 import { augmentEvents } from './events';
@@ -18,10 +19,26 @@ import {
   StreamGroupConsumer,
 } from './types';
 
+function parseReply(data: string): { reply?: any; wait?: { id?: string } } | undefined {
+  try {
+    const message = JSON.parse(data);
+    return message && typeof message === 'object' ? message : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class RedisStreams {
 
   protected readonly groups: Map<string, Map<string, StreamGroupConsumer>> = new Map();
   protected readonly config: RedisStreamsConfig;
+
+  /** Every consumer this instance created, with the connection it owns; released by `close()`. */
+  protected readonly consumers: { consumer: StreamConsumer; redis: IRedisClient }[] = [];
+
+  /** One subscriber connection shared by every `wait()`; replies are dispatched by channel. */
+  private _subscriber: IRedisClient | undefined;
+  private readonly replyChannels = new Map<string, { listeners: Set<(data: string) => void>; ready: Promise<unknown> }>();
 
   constructor(protected readonly peerName: string, config?: Partial<RedisStreamsInputConfig>) {
     this.config = RedisStreams.buildConfig(peerName, config);
@@ -37,6 +54,57 @@ export class RedisStreams {
 
   protected getConsumerRedis(): IRedisClient {
     return getNewRedisClient(this.config.redis as RedisConfig, this.config.clusterOptions);
+  }
+
+  private getSubscriber(): IRedisClient {
+    if (!this._subscriber) {
+      this._subscriber = this.getConsumerRedis();
+      this._subscriber.on('message', (channel: string, data: string) => {
+        const entry = this.replyChannels.get(channel);
+        if (entry) entry.listeners.forEach(listener => listener(data));
+      });
+    }
+    return this._subscriber;
+  }
+
+  /** Listens on `channel` until the returned function is called; resolves once the subscription is active. */
+  private async listen(channel: string, listener: (data: string) => void): Promise<() => void> {
+    const subscriber = this.getSubscriber();
+    let entry = this.replyChannels.get(channel);
+    if (!entry) {
+      entry = { listeners: new Set(), ready: Promise.resolve(subscriber.subscribe(channel)) };
+      this.replyChannels.set(channel, entry);
+    }
+    const current = entry;
+    current.listeners.add(listener);
+    const stop = () => {
+      current.listeners.delete(listener);
+      if (current.listeners.size === 0 && this.replyChannels.get(channel) === current) {
+        this.replyChannels.delete(channel);
+        Promise.resolve(subscriber.unsubscribe(channel)).catch(() => {});
+      }
+    };
+    try {
+      await current.ready;
+    } catch (err) {
+      stop();
+      throw err;
+    }
+    return stop;
+  }
+
+  /**
+   * Stops every consumer this instance started (waiting for in-flight messages and their acks), then closes
+   * all of its Redis connections so the process can exit. The instance cannot be used afterwards.
+   */
+  async close(): Promise<void> {
+    await Promise.all(this.consumers.map(({ consumer }) => consumer.dispose()));
+    for (const { redis } of this.consumers.splice(0)) redis.disconnect();
+    this.replyChannels.clear();
+    this._subscriber?.disconnect();
+    this._subscriber = undefined;
+    this._producerRedis?.disconnect();
+    this._producerRedis = undefined;
   }
 
   private static buildConfig(
@@ -57,6 +125,7 @@ export class RedisStreams {
       logger: config?.logger ?? loggerFactory.getLogger(peerName),
       ...(config?.deadLetters ? { deadLetters: config.deadLetters } : {}),
       ...(config?.clusterOptions ? { clusterOptions: config.clusterOptions } : {}),
+      ...(config?.consumerName ? { consumerName: config.consumerName } : {}),
     } as RedisStreamsConfig;
   }
 
@@ -71,7 +140,7 @@ export class RedisStreams {
       batchSize: 5,
       mode: 'parallel',
       readBlockTime: 5000,
-      peerName: this.peerName,
+      peerName: this.config.consumerName ?? this.peerName,
       maxLen: 100000,
       streamName,
       deadLetters: this.config.deadLetters
@@ -96,13 +165,26 @@ export class RedisStreams {
     handlers: Map<string, NamedEventHandler>,
     config: ConsumerConfigs,
   ): StreamConsumer {
+    const unhandled = new Set<string>();
     const handler: EventProcessor = async <T>(id: string, event: string, eventObj: IEvent<T>) => {
       let handle = handlers.get(event);
       if (!handle) handle = handlers.get('*');
-      if (!handle) return;
+      if (!handle) {
+        if (!unhandled.has(event)) {
+          unhandled.add(event);
+          this.config.logger.warn(
+            `No handler for event '${event}' on stream '${streamName}' (group '${groupName}'): such messages ` +
+            'are acknowledged without processing. Register a handler, or a \'*\' handler, to process them.',
+          );
+        }
+        return;
+      }
       return handle(id, eventObj);
     };
-    return new StreamConsumer(this.getConsumerRedis(), handler, config);
+    const redis = this.getConsumerRedis();
+    const consumer = new StreamConsumer(redis, handler, config);
+    this.consumers.push({ consumer, redis });
+    return consumer;
   }
 
   private getStreamsMap(groupName: string): Map<string, StreamGroupConsumer> {
@@ -119,7 +201,14 @@ export class RedisStreams {
     return {
       stream: (streamName: string, config?: Partial<StreamConfigs>) => {
         const existing = streams.get(streamName);
-        if (existing) return existing;
+        if (existing) {
+          if (config) {
+            this.config.logger.warn(
+              `Stream '${streamName}' of group '${groupName}' already exists: the config passed now is ignored.`,
+            );
+          }
+          return existing;
+        }
         const newStream = this.buildStream(streamName, groupName, config);
         streams.set(streamName, newStream);
         return newStream;
@@ -146,6 +235,11 @@ export class RedisStreams {
     };
 
     const handle = ((event: string | '*', handler: NamedEventHandler<any>) => {
+      if (handlers.has(event as string)) {
+        this.config.logger.warn(
+          `Handler for event '${event}' on stream '${streamName}' replaced: only one handler per event is kept.`,
+        );
+      }
       handlers.set(event as string, handler);
       return { handle, consume };
     }) as HandleFunction<any>;
@@ -170,45 +264,44 @@ export class RedisStreams {
 
     const produce = <T, R = any>(...events: (IEvent<T> | IWaitEvent<T>)[]) => {
       if (events.length === 1 && (events[0] as IWaitEvent<T>).wait) {
+        // A unique id per request: the reply channel (name_time_source) can be shared by two requests in the
+        // same millisecond. Repliers echo the whole `wait` object, so older repliers carry the id back too.
+        const original = events[0] as IWaitEvent<T>;
+        const waitEvent: IWaitEvent<T> = {
+          ...original,
+          wait: { ...original.wait, id: original.wait.id ?? randomBytes(8).toString('hex') },
+        };
         const pipeline = this.doProduce(
           this.getProducerRedis().pipeline(),
           streamName,
           readyConfigs.maxLen,
-          ...events,
+          waitEvent,
         );
         return {
           wait: async (timeout: number): Promise<R> => {
-            const redis = this.getConsumerRedis();
-            const waitEvent = events[0] as IWaitEvent<T>;
-            const channel = `${waitEvent.name}_${waitEvent.time}_${waitEvent.wait!.source}`;
-
+            const channel = `${waitEvent.name}_${waitEvent.time}_${waitEvent.wait.source}`;
             let timerId: NodeJS.Timeout | undefined;
-            let msgHandler: ((...args: any[]) => void) | undefined;
-
-            const cleanup = () => {
-              if (msgHandler) redis.off('message', msgHandler);
-              redis.unsubscribe(channel);
-              redis.disconnect();
-              /* istanbul ignore next */
-              if (timerId) clearTimeout(timerId);
-            };
-
+            let stopListening: (() => void) | undefined;
             try {
-              const reply = await new Promise<R>((resolve, reject) => {
+              return await new Promise<R>((resolve, reject) => {
                 timerId = setTimeout(() => reject(new Error('Timeout')), timeout);
-                // A failing subscribe/exec rejects right away instead of surfacing as an unhandled
-                // rejection followed by the timeout.
-                Promise.resolve(redis.subscribe(channel))
-                  .then(() => {
-                    msgHandler = (_channel: string, data: string) => resolve(JSON.parse(data)['reply']);
-                    redis.on('message', msgHandler);
+                this.listen(channel, (data: string) => {
+                  const message = parseReply(data);
+                  if (!message) return; // not a reply: ignore it rather than throw in the subscriber
+                  // A reply without an id comes from a replier on an old version: accept it as before.
+                  if (message.wait?.id && message.wait.id !== waitEvent.wait.id) return;
+                  resolve(message.reply);
+                })
+                  .then(stop => {
+                    stopListening = stop;
                     return pipeline.exec();
                   })
                   .catch(reject);
               });
-              return reply;
             } finally {
-              cleanup();
+              if (stopListening) stopListening();
+              /* istanbul ignore next */
+              if (timerId) clearTimeout(timerId);
             }
           },
         };
