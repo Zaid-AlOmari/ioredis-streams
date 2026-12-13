@@ -1,5 +1,6 @@
 import 'mocha';
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { RedisStreams } from '../src/redis-streams';
 import { StreamConsumer } from '../src/stream-consumer';
 import { IRedisClient } from '../src/redis-client';
@@ -41,6 +42,13 @@ class TestRedisStreams extends RedisStreams {
   public buildConsumerConfigsPublic(streamName: string, groupName: string, config?: Partial<StreamConfigs>) {
     return (this as any).buildConsumerConfigs(streamName, groupName, config);
   }
+}
+
+function captureLogger() {
+  const warns: string[] = [];
+  const noop = () => undefined;
+  const logger: any = { trace: noop, debug: noop, info: noop, error: noop, warn: (m: string) => { warns.push(m); } };
+  return { logger, warns };
 }
 
 function makeEvent(name = 'click', data: any = {}) {
@@ -177,84 +185,142 @@ describe('RedisStreams - produce()', () => {
     expect((fakePipe as any).exec.calledOnce).to.be.true;
   });
 
-  it('returns a wait handle for an IWaitEvent and resolves with the reply', async () => {
+  // A subscriber fake that records the 'message' listener and lets a test publish on a channel.
+  function subscriberFake() {
+    const sub = createFakeRedis();
+    let onMessage: ((channel: string, data: string) => void) | undefined;
+    sub.on.withArgs('message').callsFake((_e: string, handler: any) => { onMessage = handler; return sub; });
+    return { sub, publish: (channel: string, data: any) => onMessage!(channel, JSON.stringify(data)) };
+  }
+  // The event JSON written by the producer pipeline's XADD.
+  const producedEvent = (pipe: any) => JSON.parse(pipe.xadd.lastCall.args[pipe.xadd.lastCall.args.length - 1]);
+  const waitEvent = () => ({ name: 'ping', v: '1', data: {}, time: 1, wait: { source: 'svc' } });
+
+  function setup(onExec?: (pipe: any) => void | Promise<any>) {
     const fakeProducer = createFakeRedis();
-    const fakeConsumer = createFakeRedis();
-
-    let capturedMsgHandler: ((...a: any[]) => void) | undefined;
-    // Use withArgs('message') because sinon 9's returnsThis() takes precedence over plain callsFake()
-    fakeConsumer.on.withArgs('message').callsFake((_event: string, handler: any) => {
-      capturedMsgHandler = handler;
-      return fakeConsumer;
+    const pipes: any[] = [];
+    fakeProducer.pipeline.callsFake(() => {
+      const pipe: any = createFakeRedis();
+      pipe.xadd = sinon.stub().returns(pipe);
+      pipe.exec = sinon.stub().callsFake(async () => { if (onExec) await onExec(pipe); return []; });
+      pipes.push(pipe);
+      return pipe;
     });
-
-    // After pipeline.exec on the producer, emit the reply on the consumer
-    const fakePipe = fakeProducer.pipeline();
-    fakeProducer.pipeline.resetHistory();
-    fakeProducer.pipeline.callsFake(() => fakePipe);
-    (fakePipe as any).exec.callsFake(() => {
-      // capturedMsgHandler is set synchronously by redis.on('message', ...) before exec is called
-      if (capturedMsgHandler) capturedMsgHandler('ch', JSON.stringify({ reply: 'pong', wait: {} }));
-      return Promise.resolve([]);
-    });
-
-    // First consumer goes to registerConsumer (StreamConsumer internal), second goes to wait()
-    const rs = new TestRedisStreams(fakeProducer, [createFakeRedis(), fakeConsumer]);
+    const { sub, publish } = subscriberFake();
+    const rs = new TestRedisStreams(fakeProducer, [createFakeRedis(), sub]);
     const stream = rs.group('g').stream('s');
+    return { rs, stream, sub, publish, pipes, fakeProducer };
+  }
 
-    const waitEvent = { name: 'ping', v: '1', data: {}, time: 1, wait: { source: 'svc' } };
-    const result = await (stream.produce(waitEvent) as any).wait(5000);
+  it('resolves wait() with the reply published on name_time_source and unsubscribes afterwards', async () => {
+    let publish!: (channel: string, data: any) => void;
+    const ctx = setup(pipe => publish('ping_1_svc', { reply: 'pong', wait: producedEvent(pipe).wait }));
+    publish = ctx.publish;
+    const result = await (ctx.stream.produce(waitEvent()) as any).wait(5000);
     expect(result).to.equal('pong');
-    expect(fakeConsumer.disconnect.calledOnce).to.be.true;
+    expect(ctx.sub.subscribe.calledOnceWith('ping_1_svc')).to.be.true;
+    expect(ctx.sub.unsubscribe.calledOnceWith('ping_1_svc')).to.be.true;
+    expect(ctx.sub.disconnect.called).to.be.false; // the subscriber connection is kept for the next wait()
   });
 
-  it('cleanup skips redis.off when subscribe rejects before the message handler is attached', async () => {
-    const fakeProducer = createFakeRedis();
-    const fakeConsumer = createFakeRedis();
-    // subscribe rejects: wait() rejects with that error right away (not a timeout). msgHandler is
-    // never set, so cleanup runs without it.
-    fakeConsumer.subscribe.rejects(new Error('subscribe failed'));
+  it('adds a unique wait.id to the produced event and keeps a caller-supplied one', async () => {
+    let publish!: (channel: string, data: any) => void;
+    const ctx = setup(pipe => publish('ping_1_svc', { reply: 1, wait: producedEvent(pipe).wait }));
+    publish = ctx.publish;
+    await (ctx.stream.produce(waitEvent()) as any).wait(5000);
+    await (ctx.stream.produce(waitEvent()) as any).wait(5000);
+    const [a, b] = ctx.pipes.map(producedEvent);
+    expect(a.wait.id).to.match(/^[0-9a-f]{16}$/);
+    expect(b.wait.id).to.not.equal(a.wait.id);
+    expect(a.wait.source).to.equal('svc');
 
-    const fakePipe = fakeProducer.pipeline();
-    fakeProducer.pipeline.callsFake(() => fakePipe);
-
-    const rs = new TestRedisStreams(fakeProducer, [createFakeRedis(), fakeConsumer]);
-    const stream = rs.group('g').stream('s');
-    const waitEvent = { name: 'ping', v: '1', data: {}, time: 1, wait: { source: 'svc' } };
-    await expect((stream.produce(waitEvent) as any).wait(5000)).to.be.rejectedWith('subscribe failed');
-    // cleanup ran: msgHandler was undefined, so off() was NOT called
-    expect(fakeConsumer.off.called).to.be.false;
+    const mine = { ...waitEvent(), wait: { source: 'svc', id: 'my-id' } };
+    await (ctx.stream.produce(mine) as any).wait(5000);
+    expect(producedEvent(ctx.pipes[2]).wait.id).to.equal('my-id');
+    expect(mine.wait.id).to.equal('my-id'); // the caller's object is not modified
   });
 
-  it('rejects with the pipeline error when publishing the wait event fails', async () => {
-    const fakeProducer = createFakeRedis();
-    const fakeConsumer = createFakeRedis();
-    const fakePipe = fakeProducer.pipeline();
-    (fakePipe.exec as sinon.SinonStub).rejects(new Error('exec failed'));
-    fakeProducer.pipeline.callsFake(() => fakePipe);
+  it('ignores replies meant for another request on the same channel', async () => {
+    let publish!: (channel: string, data: any) => void;
+    const ctx = setup(pipe => {
+      publish('ping_1_svc', { reply: 'not mine', wait: { source: 'svc', id: 'someone-else' } });
+      publish('other_channel', { reply: 'not mine either' });
+      publish('ping_1_svc', { reply: 'mine', wait: producedEvent(pipe).wait });
+    });
+    publish = ctx.publish;
+    expect(await (ctx.stream.produce(waitEvent()) as any).wait(5000)).to.equal('mine');
+  });
 
-    const rs = new TestRedisStreams(fakeProducer, [createFakeRedis(), fakeConsumer]);
-    const stream = rs.group('g').stream('s');
-    const waitEvent = { name: 'ping', v: '1', data: {}, time: 1, wait: { source: 'svc' } };
-    await expect((stream.produce(waitEvent) as any).wait(5000)).to.be.rejectedWith('exec failed');
-    expect(fakeConsumer.off.called).to.be.true; // the handler was attached, then removed
-    expect(fakeConsumer.disconnect.called).to.be.true;
+  it('ignores messages on the reply channel that are not JSON objects', async () => {
+    let publishRaw!: (channel: string, data: string) => void;
+    const ctx = setup(pipe => {
+      publishRaw('ping_1_svc', 'not json');
+      publishRaw('ping_1_svc', 'null');
+      publishRaw('ping_1_svc', '42');
+      publishRaw('ping_1_svc', JSON.stringify({ reply: 'ok', wait: producedEvent(pipe).wait }));
+    });
+    const onMessage = ctx.sub.on.withArgs('message');
+    publishRaw = (channel, data) => onMessage.lastCall.args[1](channel, data);
+    expect(await (ctx.stream.produce(waitEvent()) as any).wait(5000)).to.equal('ok');
+  });
+
+  it('accepts a reply that carries no wait object', async () => {
+    let publish!: (channel: string, data: any) => void;
+    const ctx = setup(() => publish('ping_1_svc', { reply: 'bare' }));
+    publish = ctx.publish;
+    expect(await (ctx.stream.produce(waitEvent()) as any).wait(5000)).to.equal('bare');
+  });
+
+  it('accepts a reply without an id (replier on an older version)', async () => {
+    let publish!: (channel: string, data: any) => void;
+    const ctx = setup(() => publish('ping_1_svc', { reply: 'legacy', wait: { source: 'svc' } }));
+    publish = ctx.publish;
+    expect(await (ctx.stream.produce(waitEvent()) as any).wait(5000)).to.equal('legacy');
+  });
+
+  it('shares one subscriber connection and one SUBSCRIBE between concurrent waits on a channel', async () => {
+    const execs: any[] = [];
+    const ctx = setup(pipe => { execs.push(pipe); });
+    const first = (ctx.stream.produce(waitEvent()) as any).wait(5000);
+    const second = (ctx.stream.produce(waitEvent()) as any).wait(5000);
+    while (execs.length < 2) await new Promise(r => setTimeout(r, 1));
+    ctx.publish('ping_1_svc', { reply: 'B', wait: producedEvent(execs[1]).wait });
+    ctx.publish('ping_1_svc', { reply: 'A', wait: producedEvent(execs[0]).wait });
+    expect(await first).to.equal('A');
+    expect(await second).to.equal('B');
+    expect(ctx.sub.subscribe.callCount).to.equal(1);
+    expect(ctx.sub.unsubscribe.callCount).to.equal(1); // after the last waiter on the channel finished
+  });
+
+  it('rejects with the SUBSCRIBE error, and subscribes again on the next wait()', async () => {
+    let publish!: (channel: string, data: any) => void;
+    const ctx = setup(pipe => publish('ping_1_svc', { reply: 'ok', wait: producedEvent(pipe).wait }));
+    publish = ctx.publish;
+    ctx.sub.subscribe.onFirstCall().rejects(new Error('subscribe failed'));
+    await expect((ctx.stream.produce(waitEvent()) as any).wait(5000)).to.be.rejectedWith('subscribe failed');
+    expect(ctx.pipes[0].exec.called).to.be.false; // the event is not produced without a listener
+    expect(await (ctx.stream.produce(waitEvent()) as any).wait(5000)).to.equal('ok');
+    expect(ctx.sub.subscribe.callCount).to.equal(2);
+  });
+
+  it('rejects with the pipeline error when publishing the wait event fails, and unsubscribes', async () => {
+    const ctx = setup(() => { throw new Error('exec failed'); });
+    await expect((ctx.stream.produce(waitEvent()) as any).wait(5000)).to.be.rejectedWith('exec failed');
+    expect(ctx.sub.unsubscribe.calledOnceWith('ping_1_svc')).to.be.true;
+  });
+
+  it('swallows an UNSUBSCRIBE failure', async () => {
+    let publish!: (channel: string, data: any) => void;
+    const ctx = setup(pipe => publish('ping_1_svc', { reply: 'ok', wait: producedEvent(pipe).wait }));
+    publish = ctx.publish;
+    ctx.sub.unsubscribe.rejects(new Error('gone'));
+    expect(await (ctx.stream.produce(waitEvent()) as any).wait(5000)).to.equal('ok');
   });
 
   it('rejects with Timeout error when the reply does not arrive in time', async () => {
-    const fakeProducer = createFakeRedis();
-    const fakeConsumer = createFakeRedis();
-    // pipeline.exec never emits a message
-    const fakePipe = fakeProducer.pipeline();
-    fakeProducer.pipeline.resetHistory();
-    fakeProducer.pipeline.callsFake(() => fakePipe);
-    (fakePipe as any).exec.callsFake(async () => new Promise(() => {})); // never resolves
-
-    // First consumer goes to registerConsumer, second goes to wait()
-    const rs = new TestRedisStreams(fakeProducer, [createFakeRedis(), fakeConsumer]);
-    const stream = rs.group('g').stream('s');
-    const waitEvent = { name: 'ping', v: '1', data: {}, time: 1, wait: { source: 'svc' } };
-    await expect((stream.produce(waitEvent) as any).wait(1)).to.be.rejectedWith('Timeout');
+    const ctx = setup();
+    await expect((ctx.stream.produce(waitEvent()) as any).wait(1)).to.be.rejectedWith('Timeout');
+    expect(ctx.sub.unsubscribe.calledOnceWith('ping_1_svc')).to.be.true;
   });
 });
 
@@ -367,6 +433,83 @@ describe('RedisStreams - handle() and event dispatch', () => {
     const result = await (rs.capturedConsumer as any).processMessage('id-1', ['unhandled', JSON.stringify(ev)]);
     expect(result).to.be.undefined;
   });
+
+  it('warns once per event name when a message has no handler', async () => {
+    const { logger, warns } = captureLogger();
+    const rs = new TestRedisStreams(createFakeRedis(), [], { redis: { host: 'h', port: 1 }, logger });
+    rs.group('g').stream('s');
+    const msg = (name: string) => [name, JSON.stringify({ name, v: '1', data: {}, time: 1 })];
+    await (rs.capturedConsumer as any).processMessage('1', msg('a'));
+    await (rs.capturedConsumer as any).processMessage('2', msg('a'));
+    await (rs.capturedConsumer as any).processMessage('3', msg('b'));
+    expect(warns.length).to.equal(2);
+    expect(warns[0]).to.include("No handler for event 'a' on stream 's' (group 'g')");
+    expect(warns[1]).to.include("'b'");
+  });
+
+  it('warns when a handler for the same event is replaced', () => {
+    const { logger, warns } = captureLogger();
+    const rs = new TestRedisStreams(createFakeRedis(), [], { redis: { host: 'h', port: 1 }, logger });
+    const stream = rs.group('g').stream('s');
+    stream.handle('a', async () => undefined);
+    expect(warns).to.be.empty;
+    stream.handle('a', async () => undefined);
+    expect(warns[0]).to.include("Handler for event 'a' on stream 's' replaced");
+  });
+
+  it('warns when stream() is called again with a config, which is ignored', () => {
+    const { logger, warns } = captureLogger();
+    const rs = new TestRedisStreams(createFakeRedis(), [], { redis: { host: 'h', port: 1 }, logger });
+    rs.group('g').stream('s', { batchSize: 10 });
+    rs.group('g').stream('s');
+    expect(warns).to.be.empty;
+    rs.group('g').stream('s', { batchSize: 50 });
+    expect(warns[0]).to.include("Stream 's' of group 'g' already exists");
+  });
+});
+
+// ── consumerName / close() ────────────────────────────────────────────────────
+
+describe('RedisStreams - consumerName and close()', () => {
+  it('uses consumerName as the consumer name in the group, defaulting to peerName', () => {
+    const named = new TestRedisStreams(createFakeRedis(), [], { redis: { host: 'h', port: 1 }, consumerName: 'pod-7' });
+    expect(named.buildConsumerConfigsPublic('s', 'g').peerName).to.equal('pod-7');
+    const plain = new TestRedisStreams(createFakeRedis(), [], { redis: { host: 'h', port: 1 } });
+    expect(plain.buildConsumerConfigsPublic('s', 'g').peerName).to.equal('test-peer');
+  });
+
+  it('stops every consumer, then disconnects consumer, subscriber and producer connections', async () => {
+    const producer = createFakeRedis();
+    const c1 = createFakeRedis();
+    const c2 = createFakeRedis();
+    const sub = createFakeRedis();
+    const rs = new TestRedisStreams(producer, [c1, c2, sub]);
+    const s1 = rs.group('g').stream('s1');
+    rs.group('g').stream('s2');
+    const disposed: string[] = [];
+    (rs as any).consumers.forEach(({ consumer }: any, i: number) => {
+      consumer.dispose = async () => {
+        expect([c1, c2][i].disconnect.called).to.be.false; // stopped before its connection is closed
+        disposed.push(`c${i + 1}`);
+      };
+    });
+    await (s1.produce({ name: 'p', v: '1', data: {}, time: 1, wait: { source: 'x' } }) as any)
+      .wait(1).catch(() => undefined); // creates the shared subscriber
+    (rs as any)._producerRedis = producer;
+
+    await rs.close();
+
+    expect(disposed).to.deep.equal(['c1', 'c2']);
+    expect(c1.disconnect.calledOnce && c2.disconnect.calledOnce).to.be.true;
+    expect(sub.disconnect.calledOnce).to.be.true;
+    expect(producer.disconnect.calledOnce).to.be.true;
+    expect((rs as any).consumers).to.be.empty;
+  });
+
+  it('is safe to call when nothing was created', async () => {
+    const rs = new TestRedisStreams(createFakeRedis());
+    await rs.close();
+  });
 });
 
 // ── consume() / continue() ────────────────────────────────────────────────────
@@ -419,10 +562,16 @@ describe('RedisStreams - consume() and continue()', () => {
     const stopping = stop();
     unblock();
     await stopping;
-    // after stop, calling continue re-invokes start (exits immediately since disposing=true)
+    // continue() after stop() resumes reading (it used to be a no-op: the stopped flag was never reset)
+    const readsBefore = fakeConsumer.xreadgroup.callCount;
     cont();
+    await new Promise(r => setTimeout(r, 0));
+    expect(fakeConsumer.xreadgroup.callCount).to.be.greaterThan(readsBefore);
     const createCalls = fakeConsumer.xgroup.getCalls().filter((c: any) => c.args[0] === 'CREATE');
     expect(createCalls.length).to.equal(1); // only one init
+    const stopping2 = stop();
+    unblock();
+    await stopping2;
   });
 });
 

@@ -1,4 +1,4 @@
-import Redis, { ClusterOptions } from 'ioredis';
+import Redis, { ClusterOptions, RedisOptions } from 'ioredis';
 
 export interface IRedisClient {
   xgroup(...args: any[]): Promise<any>;
@@ -24,7 +24,8 @@ export interface IRedisClient {
   exec(): Promise<any>;
 }
 
-export type RedisConfig = { host: string; port: number } | { host: string; port: number }[];
+/** ioredis options for one node (host, port, password, username, db, tls, ...), or cluster seed nodes. */
+export type RedisConfig = RedisOptions | { host: string; port: number }[];
 
 export const parseClusterString = (clusterStr: string): { host: string; port: number }[] =>
   clusterStr

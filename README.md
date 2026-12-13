@@ -13,7 +13,8 @@ A TypeScript library for working with **Redis Streams** using consumer groups, t
 - Automatic backlog recovery and idle message claiming
 - Request/reply pattern with `eventWithReply` and `.wait()`
 - Dead letter queue for messages that exceed retry limits
-- Redis Cluster support
+- Fast retries: a backlog of failed messages drains at handler speed, each message still waiting `claimIdleTime` between attempts
+- Redis Cluster support, and any ioredis option (password, username, db, TLS)
 
 ## Install
 
@@ -24,6 +25,7 @@ npm install ioredis-streams
 ## Quick Start
 
 ```ts
+import { hostname } from 'os';
 import { RedisStreams, event } from 'ioredis-streams';
 
 // Define typed event factories
@@ -32,8 +34,9 @@ const UserEvents = {
   ...event('user.deleted').of<{ userId: string }>(),
 };
 
-// Create the streams client (reads REDIS_HOST / REDIS_PORT from env by default)
-const streams = new RedisStreams('my-service');
+// Create the streams client (reads REDIS_HOST / REDIS_PORT from env by default).
+// consumerName must be unique per running process (the pod name in Kubernetes).
+const streams = new RedisStreams('my-service', { consumerName: hostname() });
 
 // Get a typed stream handle
 const userStream = streams
@@ -55,8 +58,8 @@ userStream
 
 const { stop } = await userStream.consume();
 
-// Later, to shut down gracefully:
-stop();
+// Later, to shut down gracefully: stops every consumer, then closes all connections
+await streams.close();
 ```
 
 ## Documentation

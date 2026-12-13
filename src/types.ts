@@ -1,5 +1,5 @@
 import loggerFactory from '@log4js-node/log4js-api';
-import type { ClusterOptions } from 'ioredis';
+import type { ClusterOptions, RedisOptions } from 'ioredis';
 
 export interface IEvent<T> {
   time: number;
@@ -9,7 +9,8 @@ export interface IEvent<T> {
 }
 
 export interface IWaitEvent<T> extends IEvent<T> {
-  wait: { source: string };
+  /** `id` is set by `produce()` (unique per request) so a reply reaches only the request it answers. */
+  wait: { source: string; id?: string };
 }
 
 export type DeadLetterEvent = IEvent<{
@@ -20,9 +21,15 @@ export type DeadLetterEvent = IEvent<{
 }>;
 
 export type RedisStreamsConfig = {
-  redis: { host: string; port: number } | { host: string; port: number }[];
+  redis: RedisOptions | { host: string; port: number }[];
   clusterOptions?: ClusterOptions;
   logger: loggerFactory.Logger;
+  /**
+   * The consumer name used in every consumer group (default: the `peerName` passed to the constructor).
+   * It must be unique per running process: processes sharing a name share pending messages and dead-consumer
+   * bookkeeping. In Kubernetes, the pod name is a good choice.
+   */
+  consumerName?: string;
   deadLetters?: {
     stream: string;
     maxRetries: number;
@@ -31,8 +38,12 @@ export type RedisStreamsConfig = {
 };
 
 export type RedisStreamsInputConfig = Omit<RedisStreamsConfig, 'redis'> & {
+  /**
+   * Any ioredis connection options (`host`, `port`, `password`, `username`, `db`, `tls`, ...), or a cluster
+   * seed list (`'host1:port1,host2:port2'`, with options in `clusterOptions.redisOptions`).
+   */
   redis:
-    | { host: string; port: number }
+    | RedisOptions
     | { cluster: string };
   clusterOptions?: ClusterOptions;
 };

@@ -770,6 +770,36 @@ describe('StreamConsumer', () => {
     });
   });
 
+  describe('start()', () => {
+    it('returns the running loop instead of starting a second one', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      consumer.lastTimePendingCheck = Date.now();
+      let unblock!: () => void;
+      fake.xreadgroup.callsFake(async () => { await new Promise<void>(r => { unblock = r; }); return null; });
+      const first = consumer.start();
+      await new Promise(r => setTimeout(r, 0));
+      const second = consumer.start();
+      await new Promise(r => setTimeout(r, 0));
+      expect(fake.xreadgroup.callCount).to.equal(1); // one loop, one blocked read
+      const disposing = consumer.dispose();
+      unblock();
+      await Promise.all([first, second, disposing]);
+    });
+
+    it('resumes reading after dispose()', async () => {
+      const fake = createFakeRedis();
+      const consumer = new T(fake, async () => undefined, makeConfig());
+      consumer.lastTimePendingCheck = Date.now();
+      fake.xreadgroup.callsFake(async () => { consumer.testDisposing = true; return null; });
+      await consumer.start();
+      await consumer.dispose();
+      expect(consumer.testDisposing).to.be.true;
+      await consumer.start();
+      expect(fake.xreadgroup.callCount).to.equal(2);
+    });
+  });
+
   describe('dispose()', () => {
     const HOUR = 60 * 60 * 1000;
     const flat = (name: string, pending: number, idle: number) => ['name', name, 'pending', pending, 'idle', idle];

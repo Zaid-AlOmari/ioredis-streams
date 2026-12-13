@@ -21,6 +21,7 @@ The main entry point. Manages Redis connections and provides access to consumer 
 class RedisStreams {
   constructor(peerName: string, config?: Partial<RedisStreamsInputConfig>)
   group(groupName: string): ConsumerGroup
+  close(): Promise<void>
 }
 ```
 
@@ -28,8 +29,8 @@ class RedisStreams {
 
 | Parameter | Type | Description |
 |---|---|---|
-| `peerName` | `string` | Unique name for this service instance. Used as the consumer name in Redis and for logging. |
-| `config` | `Partial<RedisStreamsInputConfig>` | Optional. Redis connection, logger, dead letter config. Falls back to env vars if omitted. |
+| `peerName` | `string` | Name of this service instance, used for logging and, unless `config.consumerName` is set, as the consumer name in Redis. |
+| `config` | `Partial<RedisStreamsInputConfig>` | Optional. Redis connection (any ioredis option: password, username, db, tls, ...), `consumerName` (unique per process), logger, dead letter config. Falls back to env vars if omitted. |
 
 ```ts
 // Minimal — reads REDIS_HOST and REDIS_PORT from env
@@ -43,6 +44,17 @@ const streams = new RedisStreams('order-service', {
     maxRetries: 3,
     maxSize: 10000,
   },
+});
+```
+
+### `.close()`
+
+Stops every consumer this instance started (waiting for in-flight messages and their acks), then closes all of its Redis connections: the producer, each consumer's, and the one shared by `wait()`. Call it on shutdown so the process can exit; the instance cannot be used afterwards.
+
+```ts
+process.on('SIGTERM', async () => {
+  await streams.close();
+  process.exit(0);
 });
 ```
 
@@ -111,7 +123,7 @@ type StreamGroupConsumer = {
 Publishes one or more events to the stream immediately.
 
 - For regular events: returns `Promise<void>`
-- For a single `IWaitEvent`: returns `{ wait(timeout): Promise<ReplyType> }` — see [Request/Reply](./examples.md#requestreply-pattern)
+- For a single `IWaitEvent`: returns `{ wait(timeout): Promise<ReplyType> }` — see [Request/Reply](./examples.md#requestreply-pattern). Each request gets a unique `wait.id`, so a reply reaches only the request it answers; all `wait()` calls of a `RedisStreams` instance share one subscriber connection.
 
 ```ts
 // Produce one event
@@ -172,8 +184,8 @@ Starts the consumer loop. Must be called after all `.handle()` registrations.
 
 | Method | Description |
 |---|---|
-| `stop()` | Gracefully stops reading new messages and waits for in-flight/buffered messages to finish processing. The consumer is **not** deleted from the group: messages whose handler failed stay pending and are retried by the other consumers, exactly as for a crashed consumer. `stop()` then runs the dead-consumer cleanup once (see `deadConsumerIdleTime`), and this consumer's own name is removed by a later cleanup once it is idle and owns no pending messages. Always `await` it before your process exits (e.g. on `SIGTERM`). |
-| `continue()` | Resumes a stopped consumer without re-initializing. |
+| `stop()` | Pauses this stream's consumer: stops reading new messages and waits for in-flight/buffered messages to finish processing. Its connection stays open for `continue()`; use `streams.close()` to release connections on shutdown. The consumer is **not** deleted from the group: messages whose handler failed stay pending and are retried by the other consumers, exactly as for a crashed consumer. `stop()` then runs the dead-consumer cleanup once (see `deadConsumerIdleTime`), and this consumer's own name is removed by a later cleanup once it is idle and owns no pending messages. Always `await` it before your process exits (e.g. on `SIGTERM`). |
+| `continue()` | Resumes a stopped consumer without re-initializing. Calling it while the consumer is running does nothing. |
 
 ```ts
 const { stop, continue: resume } = await stream.consume();

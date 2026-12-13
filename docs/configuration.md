@@ -33,6 +33,23 @@ const streams = new RedisStreams('my-service', {
 });
 ```
 
+### Authentication, TLS and Other Connection Options
+
+`redis` accepts any [ioredis connection option](https://github.com/redis/ioredis/blob/v4/API.md#new-redisport-host-options):
+
+```ts
+const streams = new RedisStreams('my-service', {
+  redis: {
+    host: 'my-redis.example.com',
+    port: 6380,
+    username: 'app',                  // Redis 6+ ACL user
+    password: process.env.REDIS_PASSWORD,
+    db: 2,
+    tls: {},                          // e.g. Azure Cache, AWS ElastiCache, Upstash
+  },
+});
+```
+
 ### Redis Cluster with Custom Options
 
 Pass `clusterOptions` to control TLS, NAT mapping, retry strategies, and other ioredis `ClusterOptions`:
@@ -51,6 +68,21 @@ const streams = new RedisStreams('my-service', {
   },
 });
 ```
+
+---
+
+## Consumer Name
+
+Each process joins every consumer group under a consumer name: `consumerName` if given, otherwise the `peerName` passed to the constructor. **It must be unique per running process.** Processes that share a name share their pending (unacknowledged) messages: a restarting process picks up the in-flight messages of another one, and the dead-consumer cleanup cannot tell them apart.
+
+```ts
+import { hostname } from 'os';
+
+// peerName stays the service name (used for logging); consumerName identifies this process
+const streams = new RedisStreams('order-service', { consumerName: hostname() });
+```
+
+In Kubernetes the pod name (the default hostname, or `metadata.name` via the downward API) is a good choice.
 
 ---
 

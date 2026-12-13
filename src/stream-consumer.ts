@@ -120,9 +120,18 @@ export class StreamConsumer {
     this.logger.trace('Ready...');
   }
 
+  protected running = false;
+
+  /**
+   * Starts the reading loop, or resumes it after `dispose()`. Calling it while the loop is already running
+   * returns the running loop instead of starting a second one.
+   */
   async start(): Promise<void> {
+    if (this.running) return this.readingLoop;
     this.logger.trace('Started...');
-    this.readingLoop = this.tryReading();
+    this.disposing = false;
+    this.running = true;
+    this.readingLoop = this.tryReading().finally(() => { this.running = false; });
     await this.readingLoop;
   }
 
